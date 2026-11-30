@@ -26,6 +26,7 @@ class Backend:
 
     train: Callable[[RunConfig], None]
     build_predictor: PredictorBuilder
+    preflight: Callable[[], None] # backend executable check
 
 
 def get_backend(name: str) -> Backend:
@@ -39,4 +40,8 @@ def get_backend(name: str) -> Backend:
         module = dino
     else:
         raise ValueError(f"Unsupported detector: {name}")
-    return Backend(train=module.train, build_predictor=module.build_predictor)
+    return Backend(
+        train=module.train,
+        build_predictor=module.build_predictor,
+        preflight=module.preflight,
+    )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,20 @@ from .spec import PUBLAYNET_CATEGORIES
 
 
 SPLITS = ("train", "val")
+
+
+def annotation_fingerprints(root: str | Path) -> dict[str, str]:
+    """Return stable SHA-256 identifiers for the two COCO annotation files."""
+    root = Path(root)
+    result = {}
+    for split in SPLITS:
+        path = root / "annotations" / f"{split}.json"
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        result[f"data.{split}_annotation_sha256"] = digest.hexdigest()
+    return result
 
 
 @dataclass(frozen=True)

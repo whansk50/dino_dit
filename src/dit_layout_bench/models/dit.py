@@ -107,7 +107,7 @@ class Block(nn.Module):
         x = x + self.drop_path(self.gamma_1 * self.attn(self.norm1(x)))
         return x + self.drop_path(self.gamma_2 * self.mlp(self.norm2(x)))
 
-
+# image patch embedding on transformer
 class PatchEmbed(nn.Module):
     def __init__(self, image_size: tuple[int, int], patch_size: int, dim: int) -> None:
         super().__init__()

@@ -58,7 +58,15 @@ def _add_training_arguments(parser: argparse.ArgumentParser) -> None:
         "--batch-size", type=int, help="overrides global training.batch_size"
     )
     parser.add_argument("--epochs", type=int, help="overrides training.epochs")
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        help="optional exact optimizer-step budget; 0 uses all configured epochs",
+    )
     parser.add_argument("--amp", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument(
+        "--eval-amp", action=argparse.BooleanOptionalAction, default=None
+    )
     parser.add_argument(
         "--devices",
         help=(
@@ -114,12 +122,14 @@ def _apply_cli_overrides(
         ("run", "seed", getattr(args, "seed", None)),
         ("run", "num_workers", getattr(args, "num_workers", None)),
         ("run", "amp", getattr(args, "amp", None)),
+        ("run", "eval_amp", getattr(args, "eval_amp", None)),
         ("paths", "data_root", getattr(args, "data_root", None)),
         ("paths", "output_dir", getattr(args, "output_dir", None)),
         ("paths", "weights_dir", getattr(args, "weights_dir", None)),
         ("paths", "pretrained", getattr(args, "pretrained", None)),
         ("training", "batch_size", getattr(args, "batch_size", None)),
         ("training", "epochs", getattr(args, "epochs", None)),
+        ("training", "max_steps", getattr(args, "max_steps", None)),
     )
     for section, key, value in mappings:
         if value is not None:
@@ -145,13 +155,17 @@ def _runtime_config(
         num_workers=run["num_workers"],
         batch_size=training["batch_size"],
         epochs=training["epochs"],
+        max_steps=training["max_steps"],
         resume=resume,
         amp=run["amp"],
+        eval_amp=run["eval_amp"],
         settings=settings,
     )
 
 
-def build_config(args: argparse.Namespace, *, require_data: bool) -> RunConfig:
+def build_config(
+    args: argparse.Namespace, *, require_data: bool, require_cuda: bool = False
+) -> RunConfig:
     settings = load_settings(args.config, args.options, detector=args.detector)
     _apply_cli_overrides(settings, args)
     paths = settings["paths"]
@@ -162,7 +176,7 @@ def build_config(args: argparse.Namespace, *, require_data: bool) -> RunConfig:
             "Set a checkpoint directory with --weights-dir or paths.weights_dir"
         )
     config = _runtime_config(settings, args)
-    config.validate(require_data=require_data)
+    config.validate(require_data=require_data, require_cuda=require_cuda)
     return config
 
 
@@ -174,9 +188,12 @@ def validated_config(
     training: bool = False,
     require_pretrained: bool = False,
     require_resume: bool = False,
+    require_cuda: bool = False,
 ) -> RunConfig:
     try:
-        config = build_config(args, require_data=require_data)
+        config = build_config(
+            args, require_data=require_data, require_cuda=require_cuda
+        )
         if require_pretrained and config.pretrained is None and config.resume is None:
             raise ValueError(
                 "New training requires --pretrained or paths.pretrained in the config"

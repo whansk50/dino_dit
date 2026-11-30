@@ -145,6 +145,7 @@ class MLflowTracker:
         runtime_params = {"runtime.world_size": world_size}
         if self.action == "train":
             from dit_layout_bench.config import per_process_batch_size
+            from dit_layout_bench.data import annotation_fingerprints
 
             runtime_params.update(
                 {
@@ -154,6 +155,9 @@ class MLflowTracker:
                     "runtime.global_batch_size": self.config.batch_size,
                 }
             )
+            data_root = getattr(self.config, "data_root", None)
+            if data_root is not None:
+                runtime_params.update(annotation_fingerprints(data_root))
         if not resume_run_id:
             mlflow.log_params(runtime_params)
             mlflow.log_dict(self.config.settings, "effective-config.yaml")

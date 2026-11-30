@@ -72,6 +72,12 @@ def _validate_dino(settings: Mapping[str, Any]) -> None:
 
 
 def _validate_cascade_rcnn(settings: Mapping[str, Any]) -> None:
+    if settings["lr_scheduler"] not in {"multistep", "cosine"}:
+        raise ValueError(
+            "cascade_rcnn.lr_scheduler must be 'multistep' or 'cosine'"
+        )
+    if settings["clip_max_norm"] < 0:
+        raise ValueError("cascade_rcnn.clip_max_norm must be non-negative")
     if len(settings["anchor_sizes"]) != 4:
         raise ValueError(
             "cascade_rcnn.anchor_sizes must contain one size for each of p2/p3/p4/p5"
@@ -116,6 +122,8 @@ def _validate_common(settings: Mapping[str, Any]) -> None:
         raise ValueError("training.evaluate_every_epochs must be a positive integer")
     if training["warmup_iters"] < 0:
         raise ValueError("training.warmup_iters must be non-negative")
+    if training["max_steps"] < 0:
+        raise ValueError("training.max_steps must be non-negative")
     for key in ("detector_lr", "backbone_lr", "weight_decay", "warmup_factor"):
         if training[key] < 0:
             raise ValueError(f"training.{key} must be non-negative")
@@ -140,6 +148,17 @@ def validate_settings(settings: Mapping[str, Any]) -> None:
         if settings["training"]["prefetch_factor"] < 1:
             raise ValueError("training.prefetch_factor must be a positive integer")
         _validate_dino(settings["dino"])
+        dino = settings["dino"]
+        # StepLR repeats every step_size; reject runs where an unintended
+        # second drop would affect later training epochs.
+        if (
+            dino["scheduler"] == "step"
+            and settings["training"]["epochs"] > 2 * dino["lr_drop_epoch"]
+        ):
+            raise ValueError(
+                "dino.scheduler=step would apply more than one LR drop; "
+                "use multistep with explicit dino.lr_drop_epochs"
+            )
     elif detector == "cascade_rcnn":
         _validate_cascade_rcnn(settings["cascade_rcnn"])
     else:

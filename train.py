@@ -24,8 +24,10 @@ def _train(config: RunConfig, *, rank: int, world_size: int, init_method=None) -
         world_size=world_size,
         init_method=init_method,
     ):
+        backend = get_backend(config.detector)
+        backend.preflight()
         with MLflowTracker(config, "train"):
-            get_backend(config.detector).train(config)
+            backend.train(config)
 
 
 def _distributed_worker(
@@ -68,6 +70,7 @@ def main(argv=None) -> None:
         require_data=True,
         training=True,
         require_pretrained=True,
+        require_cuda=True,
     )
     if distributed:
         assert devices is not None

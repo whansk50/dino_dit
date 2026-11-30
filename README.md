@@ -19,6 +19,9 @@ shared 256-channel P2/P3/P4/P5 (stride 4/8/16/32)
 
 두 backend는 같은 PubLayNet category, 입력 전처리, backbone checkpoint loader,
 optimizer parameter group, prediction JSON 형식과 MLflow 기록 계약을 사용한다.
+
+실험 기획을 코드에 반영한 이유, 선택한 로직과 남은 제약은
+[`IMPLEMENTATION_REPORT.md`](IMPLEMENTATION_REPORT.md)에 정리되어 있다.
 학습과 추론 시에는 한 backend만 lazy import한다.
 
 ## 지원 범위
@@ -32,9 +35,10 @@ optimizer parameter group, prediction JSON 형식과 MLflow 기록 계약을 사
 | fresh/resume subset validator | `validate_dino_training.py` | `validate_cascade_training.py` |
 | 추가 runtime 의존성 | vendored deformable-attention CUDA op | PyTorch/CUDA 호환 Detectron2 |
 
-DDP는 CUDA/NCCL을 사용한다. BF16은 vendored deformable-attention op 검증 범위에
-포함되지 않아 현재 설정으로 노출하지 않는다. DiT attention은 CUDA FP16에서
-PyTorch Flash SDPA backend를 강제한다.
+학습과 추론 공개 진입점은 CUDA 전용이며, backend 의존성을 MLflow run 생성 전에
+검사한다. BF16은 vendored deformable-attention op 검증 범위에 포함되지 않아 현재
+설정으로 노출하지 않는다. DiT attention은 CUDA FP16에서 PyTorch Flash SDPA backend를
+강제하므로 AMP 실행은 sm80 이상 GPU와 실제 Flash SDPA kernel을 요구한다.
 
 ## 설치
 
@@ -142,10 +146,10 @@ python train.py \
 
 주요 공통 section은 다음과 같다.
 
-- `run`: detector, device, seed, process당 DataLoader worker 수, AMP
+- `run`: detector, device, seed, process당 DataLoader worker 수, train/eval AMP
 - `paths`: PubLayNet, output, checkpoint, pretrained 경로
 - `input`: resize, normalization, horizontal flip
-- `training`: global batch, epoch, LR, weight decay, warmup, 평가 주기
+- `training`: global batch, epoch 또는 exact `max_steps`, LR, weight decay, warmup, 평가 주기
 - `dit`: drop path, activation checkpointing, pyramid channel 수
 - `tracking`: MLflow URI, experiment/run 이름, logging 주기
 - `dino` 또는 `cascade_rcnn`: 선택한 detector 전용 설정
@@ -172,8 +176,12 @@ python train.py \
   --weights-dir outputs/dino-fpn256/weights \
   --pretrained /weights/dit-base-224-p16-500k-62d53a.pth \
   --batch-size 2 \
-  --amp
+  --amp --eval-amp
 ```
+
+`--max-steps 90000`처럼 optimizer-step 상한을 지정하면 두 backend 모두 해당 step에서
+종료한다. `0`은 설정한 epoch 전체를 사용한다. DINO의 LR scheduler와 checkpoint는
+여전히 epoch 경계에서 진행되므로 partial-epoch exact resume는 지원하지 않는다.
 
 ### DINO encoder ablation
 
@@ -249,6 +257,14 @@ detector checkpoint는 shape와 optimizer state가 달라 resume할 수 없다. 
 `smoke_*` 분기나 테스트 전용 동작을 본 학습 코드에 넣지 않는다. 별도 validator가
 원본 PubLayNet 이미지의 symlink와 축소 COCO annotation을 임시 작업 디렉터리에 만든
 뒤 실제 `train.py` 경로를 실행한다. 원본 dataset은 수정하지 않는다.
+
+하이퍼파라미터 screening용 split은 공식 validation을 사용하지 않고 원본 train에서
+서로 겹치지 않게 만든다. 선택된 image ID는 `subset-manifest.json`에 저장된다.
+
+```bash
+python scripts/publaynet_subset.py /data/publaynet /data/publaynet-screening \
+  --train-images 30000 --validation-images 2000 --seed 42
+```
 
 ```bash
 python scripts/validate_dino_training.py \
@@ -337,9 +353,9 @@ MLflow tracking은 기본적으로 활성화된다. 학습과 추론 run에 다�
 
 - detector, action, distributed tag
 - fresh run의 `effective-config.yaml`과 resume별 `resume-configs/` 설정
-- 학습 run의 global/per-GPU batch와 모든 run의 world size
+- 학습 run의 global/per-GPU batch, annotation SHA-256과 모든 run의 world size
 - train loss/LR 및 COCO evaluation metric
-- 추론 이미지와 prediction 수
+- train 처리량·peak GPU memory와 추론 end-to-end latency/처리량
 
 정상 종료된 동일 detector run을 resume하면 `weights/mlflow-run-id.txt`의 run ID를
 재사용해 history를 이어 쓴다. 이전 attempt가 `FAILED`, `KILLED`, `RUNNING` 상태이거나

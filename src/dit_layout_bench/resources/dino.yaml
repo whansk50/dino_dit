@@ -4,6 +4,7 @@ run:
   seed: 42
   num_workers: 4
   amp: false
+  eval_amp: false
 
 paths:
   data_root: ""
@@ -21,6 +22,7 @@ input:
 training:
   batch_size: 2
   epochs: 12
+  max_steps: 0
   detector_lr: 1.0e-4
   backbone_lr: 1.0e-5
   weight_decay: 0.05
@@ -41,7 +43,7 @@ dino:
   optimizer: adamw
   fused_optimizer: true
   adam_betas: [0.9, 0.999]
-  scheduler: step
+  scheduler: multistep
   hidden_dim: 256
   num_feature_levels: 4
   encoder_enabled: true

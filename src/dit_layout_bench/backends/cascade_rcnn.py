@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import itertools
 import json
 import math
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -91,6 +93,11 @@ def _load_api() -> CascadeAPI:
     )
 
 
+def preflight() -> None:
+    """Verify Detectron2 is importable before opening an MLflow run."""
+    _load_api()
+
+
 def _register_backbone(api: CascadeAPI) -> None:
     from dit_layout_bench.models.dit import DiTBase
     from dit_layout_bench.checkpoint import load_dit_pretrained
@@ -110,6 +117,7 @@ def _register_backbone(api: CascadeAPI) -> None:
             if cfg.MODEL.DIT.PRETRAINED:
                 report = load_dit_pretrained(encoder, cfg.MODEL.DIT.PRETRAINED)
                 print(f"DiT checkpoint: {report.summary()}")
+            # FPN
             self.pyramid = DiTFeaturePyramid(
                 encoder, out_channels=cfg.MODEL.DIT.PYRAMID_CHANNELS
             )
@@ -218,9 +226,23 @@ def _configure_training(cfg: Any, config: RunConfig) -> None:
     cfg.SOLVER.IMS_PER_BATCH = config.batch_size
     cfg.SOLVER.BASE_LR = training["detector_lr"]
     cfg.SOLVER.WEIGHT_DECAY = training["weight_decay"]
-    cfg.SOLVER.MAX_ITER = iterations_per_epoch * config.epochs
-    cfg.SOLVER.STEPS = _solver_steps(
-        cfg.SOLVER.MAX_ITER, cascade["lr_steps"]
+    epoch_budget = iterations_per_epoch * config.epochs
+    if config.max_steps > epoch_budget:
+        raise ValueError(
+            f"training.max_steps={config.max_steps} exceeds the configured "
+            f"epoch capacity of {epoch_budget} optimizer steps"
+        )
+    cfg.SOLVER.MAX_ITER = (
+        config.max_steps if config.max_steps else epoch_budget
+    )
+    cfg.SOLVER.LR_SCHEDULER_NAME = {
+        "multistep": "WarmupMultiStepLR",
+        "cosine": "WarmupCosineLR",
+    }[cascade["lr_scheduler"]]
+    cfg.SOLVER.STEPS = (
+        _solver_steps(cfg.SOLVER.MAX_ITER, cascade["lr_steps"])
+        if cascade["lr_scheduler"] == "multistep"
+        else ()
     )
     cfg.SOLVER.WARMUP_ITERS = min(
         training["warmup_iters"], max(0, iterations_per_epoch - 1)
@@ -284,6 +306,7 @@ def _build_trainer(api: CascadeAPI, config: RunConfig):
     import weakref
 
     training_settings = config.training
+    iterations_per_epoch = _iterations_per_epoch(config)
 
     from detectron2.engine import hooks
     from detectron2.engine.train_loop import HookBase
@@ -349,6 +372,58 @@ def _build_trainer(api: CascadeAPI, config: RunConfig):
                     resume_iteration=self.trainer.max_iter,
                 )
 
+    class RuntimeMetricsHook(HookBase):
+        """Measure train-only epoch segments before the evaluation hook runs."""
+
+        def before_train(self):
+            self._start_iteration = self.trainer.start_iter
+            self._start_interval()
+
+        def before_step(self):
+            if self._started_at is None:
+                self._start_iteration = self.trainer.iter
+                self._start_interval()
+
+        def _start_interval(self):
+            api.comm.synchronize()
+            if api.torch.cuda.is_available():
+                api.torch.cuda.reset_peak_memory_stats()
+                api.torch.cuda.synchronize()
+            self._started_at = time.perf_counter()
+
+        def after_step(self):
+            next_iteration = self.trainer.iter + 1
+            interval_done = (
+                next_iteration % iterations_per_epoch == 0
+                or next_iteration == self.trainer.max_iter
+            )
+            if not interval_done:
+                return
+            api.comm.synchronize()
+            if api.torch.cuda.is_available():
+                api.torch.cuda.synchronize()
+            elapsed = time.perf_counter() - self._started_at
+            iterations = next_iteration - self._start_iteration
+            tracker = active_tracker()
+            if tracker is not None and elapsed > 0:
+                metrics = {
+                    "runtime/train_seconds": elapsed,
+                    "runtime/train_images": iterations * config.batch_size,
+                    "runtime/train_throughput_img_s": (
+                        iterations * config.batch_size / elapsed
+                    ),
+                }
+                if api.torch.cuda.is_available():
+                    metrics["runtime/peak_gpu_memory_mb"] = (
+                        api.torch.cuda.max_memory_allocated()
+                        / (1024.0 * 1024.0)
+                    )
+                tracker.log_metrics(metrics, step=next_iteration)
+            self._start_iteration = next_iteration
+            # Start again in the next before_step, after EvalHook has finished,
+            # so validation time is not counted as training throughput.
+            self._started_at = None
+
     class Trainer(api.DefaultTrainer):
         def __init__(self, cfg):
             super().__init__(cfg)
@@ -365,6 +440,15 @@ def _build_trainer(api: CascadeAPI, config: RunConfig):
                 for hook in default_hooks
                 if not isinstance(hook, hooks.PeriodicCheckpointer)
             ]
+            evaluation_index = next(
+                (
+                    index
+                    for index, hook in enumerate(default_hooks)
+                    if isinstance(hook, hooks.EvalHook)
+                ),
+                len(default_hooks),
+            )
+            default_hooks.insert(evaluation_index, RuntimeMetricsHook())
             return default_hooks + [MLflowHook(), RecentCheckpointHook()]
 
         @classmethod
@@ -377,7 +461,22 @@ def _build_trainer(api: CascadeAPI, config: RunConfig):
         def build_optimizer(cls, cfg, model):
             from dit_layout_bench.optim import parameter_groups
 
-            return api.torch.optim.AdamW(
+            clip_max_norm = float(config.detector_settings["clip_max_norm"])
+
+            class FullModelClippedAdamW(api.torch.optim.AdamW):
+                def step(self, closure=None):
+                    if clip_max_norm > 0:
+                        # AMP GradScaler unscales before optimizer.step(), so
+                        # this clips the real full-model norm in both AMP modes.
+                        parameters = itertools.chain.from_iterable(
+                            group["params"] for group in self.param_groups
+                        )
+                        api.torch.nn.utils.clip_grad_norm_(
+                            parameters, clip_max_norm
+                        )
+                    return super().step(closure=closure)
+
+            return FullModelClippedAdamW(
                 parameter_groups(
                     model,
                     detector_lr=training_settings["detector_lr"],
@@ -385,6 +484,16 @@ def _build_trainer(api: CascadeAPI, config: RunConfig):
                 ),
                 weight_decay=training_settings["weight_decay"],
             )
+
+        @classmethod
+        def test(cls, cfg, model, evaluators=None):
+            device_type = api.torch.device(cfg.MODEL.DEVICE).type
+            with api.torch.amp.autocast(
+                device_type=device_type,
+                dtype=api.torch.float16,
+                enabled=bool(config.eval_amp and device_type == "cuda"),
+            ):
+                return super().test(cfg, model, evaluators)
 
     return Trainer
 
@@ -455,7 +564,12 @@ def build_predictor(config: RunConfig, *, score_threshold: float = 0.5):
         image_path = Path(image_path)
         with Image.open(image_path) as source:
             rgb = np.asarray(source.convert("RGB"))
-        output = predictor(rgb[:, :, ::-1])["instances"].to("cpu")
+        with api.torch.amp.autocast(
+            device_type=device.type,
+            dtype=api.torch.float16,
+            enabled=bool(config.eval_amp and device.type == "cuda"),
+        ):
+            output = predictor(rgb[:, :, ::-1])["instances"].to("cpu")
         return [
             prediction_record(image_path.stem, box, score, int(label) + 1)
             for box, score, label in zip(

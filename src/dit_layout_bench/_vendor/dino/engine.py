@@ -7,6 +7,7 @@ Train and eval functions used in main.py
 import math
 import os
 import sys
+import time
 from typing import Iterable
 
 from util.utils import slprint, to_device
@@ -41,7 +42,18 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     print_freq = 10
 
     _cnt = 0
+    processed_images = 0
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+        torch.cuda.synchronize(device)
+    runtime_start = time.perf_counter()
     for samples, targets in metric_logger.log_every(data_loader, print_freq, header, logger=logger):
+
+        # Stop before applying another optimizer update. Resume remains an
+        # epoch-boundary contract; partial-epoch exact resume is unsupported.
+        global_step = epoch * len(data_loader) + _cnt
+        if args.max_steps and global_step >= args.max_steps:
+            break
 
         if epoch == 0 and args.warmup_iters > 0 and _cnt <= args.warmup_iters:
             alpha = _cnt / args.warmup_iters
@@ -51,6 +63,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         optimizer.zero_grad(set_to_none=True)
         samples = samples.to(device, non_blocking=args.data_non_blocking)
+        processed_images += int(samples.tensors.shape[0])
         targets = [
             {
                 key: value.to(device, non_blocking=args.data_non_blocking)
@@ -74,7 +87,6 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
             losses = sum(loss_dict[k] * weight_dict[k] for k in loss_dict.keys() if k in weight_dict)
 
-        global_step = epoch * len(data_loader) + _cnt
         should_sync_metrics = (
             _cnt % print_freq == 0
             or global_step % args.tracking_log_every_steps == 0
@@ -152,11 +164,25 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     if getattr(criterion, 'tuning_matching', False):
         criterion.tuning_matching(epoch)
 
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    runtime_seconds = time.perf_counter() - runtime_start
+
 
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
     print("Averaged stats:", metric_logger)
     resstat = {k: meter.global_avg for k, meter in metric_logger.meters.items() if meter.count > 0}
+    global_images = processed_images * utils.get_world_size()
+    resstat.update({
+        'runtime_seconds': runtime_seconds,
+        'runtime_images': global_images,
+        'throughput_img_s': global_images / runtime_seconds if runtime_seconds else 0.0,
+        'peak_gpu_memory_mb': (
+            torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+            if device.type == "cuda" else 0.0
+        ),
+    })
     if getattr(criterion, 'loss_weight_decay', False):
         resstat.update({f'weight_{k}': v for k,v in criterion.weight_dict.items()})
     return resstat
@@ -213,7 +239,7 @@ def evaluate(model, criterion, postprocessors, data_loader, base_ds, device, out
         with torch.amp.autocast(
             device_type=device.type,
             dtype=torch.float16,
-            enabled=bool(args.amp and device.type == "cuda"),
+            enabled=bool(args.eval_amp and device.type == "cuda"),
         ):
             if need_tgt_for_training:
                 outputs = model(samples, targets)

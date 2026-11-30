@@ -43,6 +43,8 @@ python -m pip install -e .
 
 현재 torch/CUDA와 ABI가 맞는 Detectron2 설치가 필요하다. DINO를 실행하기 전에
 vendored multi-scale deformable attention을 같은 환경에서 빌드한다.
+학습·추론 진입점은 CUDA 전용이며 backend import, sm80/Flash SDPA 조건을 MLflow
+run을 열기 전에 검사한다.
 
 ```bash
 bash scripts/build_dino_ops.sh
@@ -129,6 +131,9 @@ RGB → horizontal flip(train) → short edge 480..800 / long edge ≤1333
 `configs/dino_train.yaml`과 `configs/cascade_rcnn_train.yaml`이 각각의 실행 경로와
 실험 설정을 버전 관리한다. 새 실험은 해당 detector 파일을 복사해 수정한다.
 일회성 비교 실험에만 `--options training.batch_size=4`와 같은 override를 사용한다.
+두 backend의 AP를 직접 비교할 때는 `run.eval_amp`를 같은 값으로 고정한다.
+`training.max_steps`가 0보다 크면 epoch 예산보다 먼저 도달한 exact optimizer step에서
+학습을 끝낸다.
 
 DINO의 `encoder_enabled`는 deformable encoder layer만 ablation한다. `true`이면
 `enc_layers` 값을 사용하고 `false`이면 vendored DINO에 `enc_layers=0`을 전달한다.
@@ -225,10 +230,14 @@ Backbone parameter는 기본 LR `1e-5`, pyramid/detector는 `1e-4`의 별도 Ada
 group에 들어간다. DINO는 epoch loop, Cascade는 annotation image 수를 기준으로
 epoch를 iteration으로 변환한다.
 
+screening split은 `scripts/publaynet_subset.py`로 원본 train에서 train/validation을
+서로 겹치지 않게 만든다. 공식 validation은 final 평가까지 사용하지 않는다.
+
 ## 8. MLflow
 
 `tracking.enabled: true`가 기본이다. run마다 detector/action tag, fresh 및 resume별
-effective config, train loss/LR, evaluation metric을 기록한다. DINO는 학습 callback,
+effective config, annotation SHA-256, train loss/LR, evaluation metric, 처리량과 peak
+GPU memory를 기록한다. 추론 run은 end-to-end latency와 처리량도 기록한다. DINO는 학습 callback,
 Cascade는 평가 주기와 학습 log 주기를 분리한 Detectron2 hook을 사용한다. 정상 종료된
 run은 resume 시 같은 history를 이어 쓰고, 실패·중단된 run은 `resume_of`로 연결된 새
 attempt에서 시작해 동일 step 중복을 막는다. 로컬 기본 저장소는

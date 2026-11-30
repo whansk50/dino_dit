@@ -29,8 +29,8 @@ from dit_layout_bench.backends.cascade_rcnn import (
     _solver_steps,
 )
 from dit_layout_bench.launcher import LocalLaunch, _run_process, parse_cuda_devices
-from dit_layout_bench.runtime import distributed_session
-from dit_layout_bench.data import validate_publaynet
+from dit_layout_bench.runtime import distributed_session, require_cuda_runtime
+from dit_layout_bench.data import annotation_fingerprints, validate_publaynet
 from dit_layout_bench.optim import parameter_groups
 from dit_layout_bench.prediction import (
     collect_image_paths,
@@ -39,7 +39,10 @@ from dit_layout_bench.prediction import (
 )
 from dit_layout_bench.spec import category_id_to_train_label, train_label_to_category_id
 from dit_layout_bench.tracking import MLflowTracker, process_rank, process_world_size
-from scripts.publaynet_subset import create_publaynet_subset
+from scripts.publaynet_subset import (
+    create_publaynet_subset,
+    create_publaynet_tuning_subset,
+)
 from scripts.validation_runtime import (
     PROJECT_ROOT,
     SOURCE_ROOT,
@@ -208,9 +211,14 @@ class ContractTests(unittest.TestCase):
             ]
             annotation.write_text(json.dumps(document), encoding="utf-8")
 
-            create_publaynet_subset(
-                source, destination, split="train", image_count=1, seed=7
-            )
+            try:
+                create_publaynet_subset(
+                    source, destination, split="train", image_count=1, seed=7
+                )
+            except OSError as error:
+                if getattr(error, "winerror", None) == 1314:
+                    self.skipTest("Windows symlink privilege is unavailable")
+                raise
             subset_image = destination / "train" / "train.jpg"
             subset = json.loads(
                 (destination / "annotations" / "train.json").read_text(
@@ -220,6 +228,66 @@ class ContractTests(unittest.TestCase):
             self.assertTrue(subset_image.is_symlink())
             self.assertEqual(len(subset["images"]), 1)
             self.assertEqual(len(subset["annotations"]), 1)
+
+    def test_tuning_subset_uses_disjoint_samples_from_training_split(self):
+        from PIL import Image
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            destination = root / "subset"
+            _write_publaynet_fixture(source)
+            annotation = source / "annotations" / "train.json"
+            document = json.loads(annotation.read_text(encoding="utf-8"))
+            document["images"] = [
+                {"id": image_id, "file_name": f"train-{image_id}.jpg"}
+                for image_id in range(1, 7)
+            ]
+            document["annotations"] = []
+            annotation.write_text(json.dumps(document), encoding="utf-8")
+            for image in document["images"]:
+                Image.new("RGB", (8, 8), "white").save(
+                    source / "train" / image["file_name"]
+                )
+
+            with patch.object(Path, "symlink_to"):
+                create_publaynet_tuning_subset(
+                    source,
+                    destination,
+                    train_images=3,
+                    validation_images=2,
+                    seed=7,
+                )
+
+            manifest = json.loads(
+                (destination / "subset-manifest.json").read_text(encoding="utf-8")
+            )
+            train_ids = set(manifest["train_image_ids"])
+            validation_ids = set(manifest["validation_image_ids"])
+            self.assertFalse(train_ids & validation_ids)
+            self.assertEqual(manifest["source_split"], "train")
+            self.assertEqual(len(train_ids), 3)
+            self.assertEqual(len(validation_ids), 2)
+
+    def test_annotation_fingerprint_changes_with_dataset_json(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_publaynet_fixture(root)
+            before = annotation_fingerprints(root)
+            annotation = root / "annotations" / "train.json"
+            annotation.write_text(
+                annotation.read_text(encoding="utf-8") + "\n",
+                encoding="utf-8",
+            )
+            after = annotation_fingerprints(root)
+            self.assertNotEqual(
+                before["data.train_annotation_sha256"],
+                after["data.train_annotation_sha256"],
+            )
+            self.assertEqual(
+                before["data.val_annotation_sha256"],
+                after["data.val_annotation_sha256"],
+            )
 
     def test_runtime_validator_enables_production_execution_features(self):
         args = SimpleNamespace(
@@ -451,6 +519,34 @@ class ContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     config.validate(require_data=False)
 
+    def test_step_scheduler_rejects_an_implicit_second_lr_drop(self):
+        settings = load_settings(
+            options=[
+                "training.epochs=24",
+                "dino.scheduler=step",
+                "dino.lr_drop_epoch=11",
+            ]
+        )
+        config = RunConfig(
+            "dino", FIXTURE, FIXTURE / "out", None, settings=settings
+        )
+        with self.assertRaisesRegex(ValueError, "more than one LR drop"):
+            config.validate(require_data=False)
+
+    def test_max_steps_and_evaluation_amp_cli_overrides(self):
+        args = parser_for("train").parse_args(
+            ["--max-steps", "90000", "--eval-amp"]
+        )
+        config = build_config(args, require_data=False)
+        self.assertEqual(config.max_steps, 90000)
+        self.assertTrue(config.eval_amp)
+        self.assertEqual(config.training["max_steps"], 90000)
+        self.assertTrue(config.settings["run"]["eval_amp"])
+
+    def test_benchmark_runtime_rejects_cpu_before_launch(self):
+        with self.assertRaisesRegex(RuntimeError, "requires CUDA"):
+            require_cuda_runtime("cpu", require_flash=False)
+
     def test_inference_cli_rejects_invalid_score_threshold(self):
         parser = parser_for("inference")
         with self.assertRaises(SystemExit):
@@ -536,11 +632,15 @@ class ContractTests(unittest.TestCase):
                 Image.new("RGB", (8, 8), "white").save(root / name)
             config = SimpleNamespace(
                 detector="dino",
+                device="cpu",
                 output_dir=root / "output",
                 score_threshold=lambda: 0.5,
             )
             predictor = Mock(return_value=[])
-            backend = SimpleNamespace(build_predictor=Mock(return_value=predictor))
+            backend = SimpleNamespace(
+                preflight=Mock(),
+                build_predictor=Mock(return_value=predictor),
+            )
             with patch.object(
                 inference_cli, "validated_config", return_value=config
             ), patch.object(
@@ -554,6 +654,7 @@ class ContractTests(unittest.TestCase):
             backend.build_predictor.assert_called_once_with(
                 config, score_threshold=0.5
             )
+            backend.preflight.assert_called_once_with()
             self.assertEqual(predictor.call_count, 2)
             self.assertTrue(
                 all(
@@ -597,6 +698,8 @@ class ContractTests(unittest.TestCase):
         self.assertIn("data_prefetch_factor=2", arguments)
         self.assertIn("ddp_gradient_as_bucket_view=True", arguments)
         self.assertIn("ddp_static_graph=True", arguments)
+        self.assertIn("max_steps=0", arguments)
+        self.assertIn("eval_amp=False", arguments)
 
     def test_dino_encoder_can_be_disabled_without_changing_its_depth_setting(self):
         settings = load_settings(options=["dino.encoder_enabled=false"])
@@ -623,7 +726,16 @@ class ContractTests(unittest.TestCase):
 
     def test_dino_denoising_tensors_follow_target_device(self):
         _activate_dino()
-        from models.dino.dn_components import prepare_for_cdn
+        from importlib import util as importlib_util
+        from dit_layout_bench.paths import DINO_ROOT
+
+        path = DINO_ROOT / "models" / "dino" / "dn_components.py"
+        spec = importlib_util.spec_from_file_location("_test_dino_dn_components", path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib_util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        prepare_for_cdn = module.prepare_for_cdn
 
         label_encoder = torch.nn.Embedding(6, 8)
         targets = [

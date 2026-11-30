@@ -90,6 +90,17 @@ def _load_dino_main():
     return module
 
 
+def preflight() -> None:
+    """Import the vendored runner and its compiled deformable-attention op."""
+    try:
+        _load_dino_main()
+    except (ImportError, ModuleNotFoundError) as error:
+        raise RuntimeError(
+            "DINO CUDA op is unavailable; run bash scripts/build_dino_ops.sh "
+            "in the active PyTorch/CUDA environment"
+        ) from error
+
+
 def build_dino_backbone(args):
     """Build the interface expected by DINO's detector constructor."""
     _activate_dino()
@@ -194,12 +205,14 @@ def _effective_dino_values(
             else config.batch_size
         ),
         "epochs": config.epochs,
+        "max_steps": config.max_steps,
         "lr": training["detector_lr"],
         "lr_backbone": training["backbone_lr"],
         "weight_decay": training["weight_decay"],
         "warmup_iters": training["warmup_iters"],
         "warmup_factor": training["warmup_factor"],
         "evaluate_every_epochs": training["evaluate_every_epochs"],
+        "eval_amp": config.eval_amp,
         "dit_pretrained": (
             str(config.pretrained) if config.pretrained and not config.resume else None
         ),
@@ -428,7 +441,11 @@ def build_predictor(config: RunConfig, *, score_threshold: float = 0.5):
             tensor, list(config.input["mean"]), list(config.input["std"])
         )
         samples = nested_tensor_from_tensor_list([tensor]).to(config.device)
-        with torch.inference_mode():
+        with torch.inference_mode(), torch.amp.autocast(
+            device_type=torch.device(config.device).type,
+            dtype=torch.float16,
+            enabled=bool(config.eval_amp),
+        ):
             outputs = model(samples)
             target_sizes = torch.tensor(
                 [[original_height, original_width]], device=config.device

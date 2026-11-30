@@ -27,6 +27,41 @@ def activate_device(device: str):
     return torch.device("cuda", index)
 
 
+def require_cuda_runtime(device: str, *, require_flash: bool) -> object:
+    """Reject unsupported benchmark devices before data or tracking setup."""
+    import torch
+    import torch.nn.functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    requested = torch.device(device)
+    if requested.type != "cuda":
+        raise RuntimeError(
+            f"This benchmark requires CUDA; received run.device={device!r}"
+        )
+    selected = activate_device(device)
+    if not require_flash:
+        return selected
+
+    major, minor = torch.cuda.get_device_capability(selected)
+    if major < 8:
+        raise RuntimeError(
+            "FP16 benchmark runs require an sm80-or-newer GPU for Flash SDPA; "
+            f"cuda:{selected.index} reports sm{major}{minor}"
+        )
+    try:
+        # A capability check alone cannot prove that this PyTorch/CUDA build
+        # contains a usable Flash kernel, so execute a minimal real probe.
+        query = torch.zeros((1, 1, 8, 64), device=selected, dtype=torch.float16)
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            F.scaled_dot_product_attention(query, query, query)
+        torch.cuda.synchronize(selected)
+    except (RuntimeError, NotImplementedError) as error:
+        raise RuntimeError(
+            "Flash SDPA is unavailable in the selected PyTorch/CUDA runtime"
+        ) from error
+    return selected
+
+
 @contextmanager
 def distributed_session(
     device: str,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -67,11 +68,28 @@ def create_publaynet_subset(
     split: str,
     image_count: int,
     seed: int,
-) -> None:
+    source_split: str | None = None,
+    exclude_image_ids: set[int] | frozenset[int] = frozenset(),
+) -> set[int]:
     """Create one COCO split using symlinks without modifying source data."""
     source_root = source_root.resolve()
-    source_image_root = (source_root / split).resolve()
-    document = _read_coco(source_root / "annotations" / f"{split}.json")
+    source_split = source_split or split
+    source_image_root = (source_root / source_split).resolve()
+    document = _read_coco(
+        source_root / "annotations" / f"{source_split}.json"
+    )
+    if exclude_image_ids:
+        document = dict(document)
+        document["images"] = [
+            image
+            for image in document["images"]
+            if int(image["id"]) not in exclude_image_ids
+        ]
+        document["annotations"] = [
+            annotation
+            for annotation in document["annotations"]
+            if int(annotation["image_id"]) not in exclude_image_ids
+        ]
     selected_images = _select_images(document, image_count, seed=seed)
     selected_ids = {int(image["id"]) for image in selected_images}
     selected_annotations = [
@@ -90,7 +108,7 @@ def create_publaynet_subset(
             source_image.relative_to(source_image_root)
         except ValueError as error:
             raise ValueError(
-                f"Image path escapes the {split} directory: {relative_path}"
+                f"Image path escapes the {source_split} directory: {relative_path}"
             ) from error
         if not source_image.is_file():
             raise FileNotFoundError(f"PubLayNet image not found: {source_image}")
@@ -123,6 +141,48 @@ def create_publaynet_subset(
         json.dumps(subset, ensure_ascii=False), encoding="utf-8"
     )
     temporary_annotation.replace(annotation_path)
+    return selected_ids
+
+
+def create_publaynet_tuning_subset(
+    source_root: Path,
+    destination_root: Path,
+    *,
+    train_images: int,
+    validation_images: int,
+    seed: int,
+) -> None:
+    """Create disjoint screening splits while leaving official val untouched."""
+    train_ids = create_publaynet_subset(
+        source_root,
+        destination_root,
+        split="train",
+        source_split="train",
+        image_count=train_images,
+        seed=seed,
+    )
+    validation_ids = create_publaynet_subset(
+        source_root,
+        destination_root,
+        split="val",
+        source_split="train",
+        image_count=validation_images,
+        seed=seed + 1,
+        exclude_image_ids=train_ids,
+    )
+    manifest = {
+        "source_split": "train",
+        "seed": seed,
+        "train_image_ids": sorted(train_ids),
+        "validation_image_ids": sorted(validation_ids),
+    }
+    destination_root.mkdir(parents=True, exist_ok=True)
+    manifest_path = destination_root / "subset-manifest.json"
+    temporary_manifest = destination_root / ".subset-manifest.json.tmp"
+    temporary_manifest.write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    temporary_manifest.replace(manifest_path)
 
 
 def prepare_empty_work_dir(requested: Path | None, *, prefix: str) -> tuple[Path, bool]:
@@ -136,3 +196,29 @@ def prepare_empty_work_dir(requested: Path | None, *, prefix: str) -> tuple[Path
         raise ValueError(f"--work-dir must be empty: {requested}")
     requested.mkdir(parents=True, exist_ok=True)
     return requested, False
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Create disjoint PubLayNet screening train/validation splits "
+            "from the original training split"
+        )
+    )
+    parser.add_argument("source_root", type=Path)
+    parser.add_argument("destination_root", type=Path)
+    parser.add_argument("--train-images", type=int, default=30_000)
+    parser.add_argument("--validation-images", type=int, default=2_000)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+    create_publaynet_tuning_subset(
+        args.source_root,
+        args.destination_root,
+        train_images=args.train_images,
+        validation_images=args.validation_images,
+        seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()

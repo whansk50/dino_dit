@@ -4,6 +4,7 @@ run:
   seed: 42
   num_workers: 8
   amp: true
+  eval_amp: true
 
 paths:
   data_root: ./publaynet
@@ -14,6 +15,7 @@ paths:
 training:
   batch_size: 2
   epochs: 12
+  max_steps: 0  # 0 uses the full epoch budget
   detector_lr: 1.0e-4
   backbone_lr: 1.0e-5
   weight_decay: 0.05
@@ -35,6 +37,8 @@ dit:
 
 cascade_rcnn:
   score_threshold: 0.5
+  lr_scheduler: multistep
+  clip_max_norm: 0.0
   anchor_sizes: [32, 64, 128, 256]
   aspect_ratios: [0.5, 1.0, 2.0]
   lr_steps: [0.75, 0.9]

@@ -175,8 +175,10 @@ class RunConfig:
     num_workers: int = 4
     batch_size: int = 2
     epochs: int = 12
+    max_steps: int = 0
     resume: Path | None = None
     amp: bool = False
+    eval_amp: bool = False
     settings: dict[str, Any] = field(default_factory=load_settings)
     weights_dir: Path = Path("weights")
 
@@ -207,7 +209,9 @@ class RunConfig:
     def score_threshold(self) -> float:
         return float(self.detector_settings["score_threshold"])
 
-    def validate(self, *, require_data: bool = True) -> None:
+    def validate(
+        self, *, require_data: bool = True, require_cuda: bool = False
+    ) -> None:
         if self.detector not in DETECTORS:
             raise ValueError(f"detector must be one of {DETECTORS}, got {self.detector!r}")
         configured_detector = self.settings["run"]["detector"]
@@ -215,6 +219,14 @@ class RunConfig:
             raise ValueError(
                 f"RunConfig detector={self.detector} does not match "
                 f"settings run.detector={configured_detector}"
+            )
+        validate_settings(self.settings)
+        if require_cuda:
+            from .runtime import require_cuda_runtime
+
+            require_cuda_runtime(
+                self.device,
+                require_flash=bool(self.amp or self.eval_amp),
             )
         if require_data and not self.data_root.is_dir():
             raise FileNotFoundError(f"PubLayNet root not found: {self.data_root}")
@@ -239,4 +251,5 @@ class RunConfig:
                 raise FileNotFoundError(f"Resume checkpoint not found: {self.resume}")
         if self.batch_size < 1 or self.epochs < 1 or self.num_workers < 0:
             raise ValueError("batch_size/epochs must be positive and num_workers non-negative")
-        validate_settings(self.settings)
+        if self.max_steps < 0:
+            raise ValueError("training.max_steps must be non-negative")

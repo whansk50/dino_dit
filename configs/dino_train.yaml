@@ -4,6 +4,7 @@ run:
   seed: 42
   num_workers: 8
   amp: true
+  eval_amp: true
 
 paths:
   data_root: ./publaynet
@@ -14,6 +15,7 @@ paths:
 training:
   batch_size: 6  # global; two GPUs use three images each
   epochs: 12
+  max_steps: 0  # 0 uses the full epoch budget
   detector_lr: 1.0e-4
   backbone_lr: 1.0e-5
   weight_decay: 0.05
@@ -41,7 +43,7 @@ dino:
   optimizer: adamw
   fused_optimizer: true
   adam_betas: [0.9, 0.999]
-  scheduler: step
+  scheduler: multistep
   hidden_dim: 256
   num_feature_levels: 4
   encoder_enabled: true

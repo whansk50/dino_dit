@@ -230,6 +230,14 @@ def main(args, integration=None):
     # Warmup is iteration-based and completes within the first epoch so the
     # epoch-based scheduler retains its expected state and resume semantics.
     args.warmup_iters = min(args.warmup_iters, max(0, len(data_loader_train) - 1))
+    # Refuse a silently truncated "exact" step budget. Epochs are the capacity;
+    # max_steps is the actual stopping point when it is non-zero.
+    epoch_step_capacity = args.epochs * len(data_loader_train)
+    if args.max_steps > epoch_step_capacity:
+        raise ValueError(
+            f"max_steps={args.max_steps} exceeds the configured epoch capacity "
+            f"of {epoch_step_capacity} optimizer steps"
+        )
 
     if args.scheduler == 'multistep':
         lr_scheduler = torch.optim.lr_scheduler.MultiStepLR(optimizer, milestones=args.lr_drop_list)
@@ -337,6 +345,13 @@ def main(args, integration=None):
             logger=(logger if args.save_log else None), ema_m=ema_m,
             scaler=scaler,
             step_callback=getattr(integration, 'on_train_step', None))
+        completed_steps = min(
+            (epoch + 1) * len(data_loader_train),
+            args.max_steps or (epoch + 1) * len(data_loader_train),
+        )
+        reached_step_budget = bool(
+            args.max_steps and completed_steps >= args.max_steps
+        )
         train_epoch_callback = getattr(integration, 'on_train_epoch', None)
         if train_epoch_callback is not None:
             train_epoch_callback(train_stats, epoch + 1)
@@ -345,6 +360,7 @@ def main(args, integration=None):
         should_evaluate = (
             (epoch + 1) % args.evaluate_every_epochs == 0
             or epoch + 1 == args.epochs
+            or reached_step_budget
         )
         test_stats = {}
         coco_evaluator = None
@@ -444,6 +460,8 @@ def main(args, integration=None):
                     for name in filenames:
                         torch.save(coco_evaluator.coco_eval["bbox"].eval,
                                    output_dir / "eval" / name)
+        if reached_step_budget:
+            break
     total_time = time.time() - start_time
     total_time_str = str(datetime.timedelta(seconds=int(total_time)))
     print('Training time {}'.format(total_time_str))
