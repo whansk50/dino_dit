@@ -17,5 +17,5 @@ outputs/
 weights/
 mlruns/
 mlflow.db
-publaynet.tar.gz
+publaynet.tar*
 .claude/

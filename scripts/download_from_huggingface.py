@@ -56,8 +56,34 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         help="Limit each split for a conversion smoke test",
     )
-    parser.add_argument("--progress-every", type=int, default=1000)
+    parser.add_argument(
+        "--progress-bar",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Show a tqdm progress bar per split (default: true)",
+    )
+    parser.add_argument(
+        "--progress-every",
+        type=int,
+        default=1000,
+        help="Log interval in images when --no-progress-bar is used",
+    )
     return parser
+
+
+def _split_size(rows: Any, source_split: str) -> int | None:
+    """Best-effort example count from Hub metadata (streaming has no len())."""
+    try:
+        splits = rows.info.splits
+        if splits and source_split in splits:
+            count = int(splits[source_split].num_examples)
+            return count if count > 0 else None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    try:
+        return len(rows)
+    except TypeError:
+        return None
 
 
 def _json(value: Any) -> str:
@@ -141,12 +167,16 @@ def export_split(
     resume: bool = False,
     max_images: int | None = None,
     progress_every: int = 1000,
+    progress_bar: bool = True,
+    total: int | None = None,
 ) -> tuple[int, int]:
     """Export one iterable split without retaining all annotations in memory."""
     if max_images is not None and max_images < 1:
         raise ValueError("max_images must be positive")
     if progress_every < 1:
         raise ValueError("progress_every must be positive")
+    if max_images is not None:
+        total = max_images if total is None else min(total, max_images)
 
     image_dir = output_root / destination_split
     annotation_dir = output_root / "annotations"
@@ -162,6 +192,17 @@ def export_split(
     seen_image_ids: set[int] = set()
     image_count = 0
     annotation_count = 0
+    bar = None
+    if progress_bar:
+        from tqdm.auto import tqdm
+
+        bar = tqdm(
+            total=total,
+            desc=f"[{destination_split}]",
+            unit="img",
+            dynamic_ncols=True,
+            mininterval=0.5,
+        )
     with json_part.open("w", encoding="utf-8") as output, annotation_part.open(
         "w", encoding="utf-8"
     ) as annotation_output:
@@ -205,13 +246,20 @@ def export_split(
                 annotation_output.write("\n")
                 annotation_count += 1
             image_count += 1
-            if image_count % progress_every == 0:
+            if bar is not None:
+                bar.update(1)
+                if image_count % 100 == 0:
+                    bar.set_postfix(annotations=f"{annotation_count:,}", refresh=False)
+            elif image_count % progress_every == 0:
                 print(
                     f"[{destination_split}] images={image_count:,}, "
                     f"annotations={annotation_count:,}",
                     flush=True,
                 )
 
+        if bar is not None:
+            bar.set_postfix(annotations=f"{annotation_count:,}")
+            bar.close()
         output.write('],"annotations":[')
         annotation_output.flush()
         first_annotation = True
@@ -262,6 +310,7 @@ def main(argv: list[str] | None = None) -> None:
             split=source_split,
             **load_options,
         )
+        total = _split_size(rows, source_split)
         # Preserve encoded JPEG bytes where possible and avoid eager pixel decoding.
         rows = rows.cast_column("image", HuggingFaceImage(decode=False))
         export_split(
@@ -273,6 +322,8 @@ def main(argv: list[str] | None = None) -> None:
             resume=args.resume,
             max_images=args.max_images_per_split,
             progress_every=args.progress_every,
+            progress_bar=args.progress_bar,
+            total=total,
         )
 
 
