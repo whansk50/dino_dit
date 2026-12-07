@@ -4,7 +4,7 @@ __pycache__/
 *.so
 .pytest_cache/
 nohup.out
-./.vscode/
+.vscode/
 ./DINO/
 ./dit/
 train.log
@@ -18,3 +18,4 @@ weights/
 mlruns/
 mlflow.db
 publaynet.tar.gz
+.claude/
