@@ -235,7 +235,7 @@ DDP 사이에서 호환된다.
 
 ### 학습 재개
 
-학습 재개 대상은 오직 `paths.weights_dir/recent.pth`다.
+`--resume`은 `paths.weights_dir/recent.pth`에서 학습을 재개한다.
 
 ```bash
 python train.py --config configs/dino_train.yaml --resume
@@ -246,6 +246,20 @@ python train.py --config configs/cascade_rcnn_train.yaml --resume
 자동 탐색하지 않는다. 설정된 평가 주기와 마지막 epoch의 validation이 성공하면
 `recent.pth`를 갱신한다. resume 시 model, optimizer, LR scheduler, AMP 활성화 시
 scaler와 완료된 epoch/iteration 상태를 복원한다.
+
+DINO에서 `--options training.save_every_steps=1000`을 지정하면 1,000 iteration마다
+중간 체크포인트를 `paths.weights_dir/recent-step.pth`에 저장한다. 기본값 `0`은 중간
+저장을 끈다. 검증을 수행하는 epoch 마지막 iteration과 겹치면 검증 후 `recent.pth`에
+저장한다. 중단 후 같은 실험의 더 최신 파일을 확인해 `--resume` 또는 `--resume-step`을
+선택한다. 다음 중간 체크포인트도 저장하려면 재개 명령에 저장 주기를 다시 지정한다.
+
+```bash
+python train.py --config configs/dino_train.yaml --resume-step --options training.save_every_steps=1000
+```
+
+DINO의 epoch 중간 재개는 저장된 iteration과 LR 진행 위치를 복원한다. 동일한
+epoch당 iteration 수, GPU당 배치 크기, GPU 개수가 필요하다. DataLoader는 새로
+시작하므로 중단 없이 실행했을 때와 이미지 순서가 달라질 수 있다.
 
 현재 pyramid는 stride-16 DiT feature를 먼저 `768 → pyramid_channels`로 projection한
 뒤 P2/P3/P4/P5로 변환한다. projection 이전에 768 channel로 pyramid를 만들던 legacy

@@ -206,6 +206,7 @@ def _effective_dino_values(
         ),
         "epochs": config.epochs,
         "max_steps": config.max_steps,
+        "save_every_steps": training["save_every_steps"],
         "lr": training["detector_lr"],
         "lr_backbone": training["backbone_lr"],
         "weight_decay": training["weight_decay"],

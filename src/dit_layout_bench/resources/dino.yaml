@@ -23,6 +23,7 @@ training:
   batch_size: 2
   epochs: 12
   max_steps: 0
+  save_every_steps: 0
   detector_lr: 1.0e-4
   backbone_lr: 1.0e-5
   weight_decay: 0.05

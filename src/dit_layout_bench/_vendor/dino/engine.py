@@ -23,7 +23,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, max_norm: float = 0, 
                     wo_class_error=False, lr_scheduler=None, args=None, logger=None,
-                    ema_m=None, scaler=None, step_callback=None):
+                    ema_m=None, scaler=None, step_callback=None, *,
+                    start_batch=0, stop_batch=None, checkpoint_callback=None):
     if scaler is None:
         raise ValueError("train_one_epoch requires a persistent GradScaler")
 
@@ -41,22 +42,24 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     header = 'Epoch: [{}]'.format(epoch)
     print_freq = 10
 
-    _cnt = 0
+    steps_per_epoch = len(data_loader)
+    epoch_start_step = epoch * steps_per_epoch
+    if stop_batch is None:
+        stop_batch = steps_per_epoch
+        if args.max_steps:
+            stop_batch = max(start_batch, min(stop_batch, args.max_steps - epoch_start_step))
     processed_images = 0
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
         torch.cuda.synchronize(device)
     runtime_start = time.perf_counter()
-    for samples, targets in metric_logger.log_every(data_loader, print_freq, header, logger=logger):
-
-        # Stop before applying another optimizer update. Resume remains an
-        # epoch-boundary contract; partial-epoch exact resume is unsupported.
-        global_step = epoch * len(data_loader) + _cnt
-        if args.max_steps and global_step >= args.max_steps:
-            break
-
-        if epoch == 0 and args.warmup_iters > 0 and _cnt <= args.warmup_iters:
-            alpha = _cnt / args.warmup_iters
+    batches = metric_logger.log_every(
+        data_loader, print_freq, header, logger=logger, start=start_batch, stop=stop_batch,
+    )
+    for batch_index, (samples, targets) in enumerate(batches, start_batch):
+        global_step = epoch_start_step + batch_index
+        if epoch == 0 and args.warmup_iters > 0 and batch_index <= args.warmup_iters:
+            alpha = batch_index / args.warmup_iters
             factor = args.warmup_factor * (1 - alpha) + alpha
             for group in optimizer.param_groups:
                 group['lr'] = group['initial_lr'] * factor
@@ -88,9 +91,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             losses = sum(loss_dict[k] * weight_dict[k] for k in loss_dict.keys() if k in weight_dict)
 
         should_sync_metrics = (
-            _cnt % print_freq == 0
+            batch_index % print_freq == 0
             or global_step % args.tracking_log_every_steps == 0
-            or _cnt == len(data_loader) - 1
+            or batch_index == stop_batch - 1
         )
         # Full loss synchronization is logging-only. Avoid putting this small,
         # latency-bound collective in front of every DDP backward pass.
@@ -131,6 +134,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             if epoch >= args.ema_epoch:
                 ema_m.update(model)
 
+        if checkpoint_callback is not None:
+            checkpoint_callback(epoch, global_step + 1)
+
         metric_logger.update(loss=loss_value, **loss_dict_reduced_scaled, **loss_dict_reduced_unscaled)
         if 'class_error' in loss_dict_reduced:
             metric_logger.update(class_error=loss_dict_reduced['class_error'])
@@ -153,15 +159,13 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 step_metrics["lr_backbone"] = optimizer.param_groups[1]["lr"]
             step_callback(step_metrics, global_step)
 
-        _cnt += 1
-        if args.debug:
-            if _cnt % 15 == 0:
-                print("BREAK!"*5)
-                break
+        if args.debug and (batch_index - start_batch + 1) % 15 == 0:
+            print("BREAK!"*5)
+            break
 
-    if getattr(criterion, 'loss_weight_decay', False):
+    if stop_batch == steps_per_epoch and getattr(criterion, 'loss_weight_decay', False):
         criterion.loss_weight_decay(epoch=epoch)
-    if getattr(criterion, 'tuning_matching', False):
+    if stop_batch == steps_per_epoch and getattr(criterion, 'tuning_matching', False):
         criterion.tuning_matching(epoch)
 
     if device.type == "cuda":

@@ -9,7 +9,7 @@ from typing import Any, Mapping
 
 import yaml
 
-from .paths import CONFIG_ROOT, RECENT_CHECKPOINT_NAME
+from .paths import CONFIG_ROOT, RECENT_CHECKPOINT_NAME, STEP_CHECKPOINT_NAME
 from .settings_validation import validate_settings
 
 
@@ -241,11 +241,16 @@ class RunConfig:
         ):
             raise FileNotFoundError(f"DiT checkpoint not found: {self.pretrained}")
         if self.resume is not None:
-            expected_resume = self.weights_dir / RECENT_CHECKPOINT_NAME
-            if self.resume.resolve() != expected_resume.resolve():
+            checkpoint_names = [RECENT_CHECKPOINT_NAME]
+            if self.detector == "dino":
+                checkpoint_names.append(STEP_CHECKPOINT_NAME)
+            allowed_paths = {
+                (self.weights_dir / name).resolve() for name in checkpoint_names
+            }
+            if self.resume.resolve() not in allowed_paths:
+                allowed_names = " or ".join(f"weights_dir/{name}" for name in checkpoint_names)
                 raise ValueError(
-                    "Resume checkpoint must be exactly "
-                    f"weights_dir/recent.pth: {expected_resume}"
+                    f"Resume checkpoint must be exactly {allowed_names}: {self.weights_dir}"
                 )
             if not self.resume.is_file():
                 raise FileNotFoundError(f"Resume checkpoint not found: {self.resume}")

@@ -147,6 +147,8 @@ def validate_settings(settings: Mapping[str, Any]) -> None:
     if detector == "dino":
         if settings["training"]["prefetch_factor"] < 1:
             raise ValueError("training.prefetch_factor must be a positive integer")
+        if settings["training"]["save_every_steps"] < 0:
+            raise ValueError("training.save_every_steps must be non-negative")
         _validate_dino(settings["dino"])
         dino = settings["dino"]
         # StepLR repeats every step_size; reject runs where an unintended

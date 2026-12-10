@@ -185,9 +185,10 @@ python inference.py --config configs/cascade_rcnn_train.yaml --resume \
 ```
 
 `--resume`을 지정한 경우에만 모델, optimizer, LR scheduler 및 완료 epoch를
-`paths.weights_dir/recent.pth`에서 복원한다. 다른 디렉터리나 파일명은 탐색하지
-않는다. resume에는 detector 전체 가중치가 있으므로 `paths.pretrained`는 무시한다.
-`--resume`을 생략하면 pretrained 가중치에서 새 학습을 시작한다.
+`paths.weights_dir/recent.pth`에서 복원한다. DINO 학습은
+`--resume-step`으로 같은 디렉터리의 `recent-step.pth`에서 재개할 수도 있다.
+재개에는 detector 전체 가중치가 있으므로 `paths.pretrained`는 무시한다.
+재개 옵션을 생략하면 pretrained 가중치에서 새 학습을 시작한다.
 
 `--devices`에 GPU ID를 두 개 이상 지정하면 `train.py`가
 `torch.multiprocessing.spawn`으로 process를 만들고, 각 process에서
@@ -223,8 +224,10 @@ gradient bucket view와 static graph를 사용한다. AMP dtype은 FP16으로 �
 
 DINO의 linear warmup은 첫 epoch 안에서 `training.warmup_iters`만큼 적용된다.
 평가는 `training.evaluate_every_epochs` 주기와 마지막 epoch에 실행한다.
-validation이 성공할 때마다 `paths.weights_dir/recent.pth`를 고정된 재개 대상으로
-갱신한다. 마지막 epoch에도 validation을 실행하므로 이 파일이 최종 가중치가 된다.
+validation이 성공할 때마다 `paths.weights_dir/recent.pth`를 갱신한다. 마지막
+epoch에도 validation을 실행하므로 이 파일이 최종 가중치가 된다. DINO는
+`training.save_every_steps`를 양수로 설정하면 평가 사이에도 `recent-step.pth`를
+갱신한다. 중간 재개의 상세 동작은 [README의 학습 재개](README.md#학습-재개)를 참고한다.
 
 Backbone parameter는 기본 LR `1e-5`, pyramid/detector는 `1e-4`의 별도 AdamW
 group에 들어간다. DINO는 epoch loop, Cascade는 annotation image 수를 기준으로

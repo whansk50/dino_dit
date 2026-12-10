@@ -9,6 +9,7 @@ import random
 import subprocess
 import time
 from collections import OrderedDict, defaultdict, deque
+from itertools import islice
 import datetime
 import pickle
 from typing import Optional, List
@@ -229,20 +230,23 @@ class MetricLogger(object):
     def add_meter(self, name, meter):
         self.meters[name] = meter
 
-    def log_every(self, iterable, print_freq, header=None, logger=None):
+    def log_every(self, iterable, print_freq, header=None, logger=None, *, start=0, stop=None):
         if logger is None:
             print_func = print
         else:
             print_func = logger.info
 
-        i = 0
+        if stop is None:
+            stop = start + len(iterable)
+        else:
+            iterable = islice(iterable, stop - start)
         if not header:
             header = ''
         start_time = time.time()
         end = time.time()
         iter_time = SmoothedValue(fmt='{avg:.4f}')
         data_time = SmoothedValue(fmt='{avg:.4f}')
-        space_fmt = ':' + str(len(str(len(iterable)))) + 'd'
+        space_fmt = ':' + str(len(str(stop))) + 'd'
         if torch.cuda.is_available():
             log_msg = self.delimiter.join([
                 header,
@@ -263,31 +267,30 @@ class MetricLogger(object):
                 'data: {data}'
             ])
         MB = 1024.0 * 1024.0
-        for obj in iterable:
+        for i, obj in enumerate(iterable, start):
             data_time.update(time.time() - end)
             yield obj
 
             iter_time.update(time.time() - end)
-            if i % print_freq == 0 or i == len(iterable) - 1:
-                eta_seconds = iter_time.global_avg * (len(iterable) - i)
+            if i % print_freq == 0 or i == stop - 1:
+                eta_seconds = iter_time.global_avg * (stop - i)
                 eta_string = str(datetime.timedelta(seconds=int(eta_seconds)))
                 if torch.cuda.is_available():
                     print_func(log_msg.format(
-                        i, len(iterable), eta=eta_string,
+                        i, stop, eta=eta_string,
                         meters=str(self),
                         time=str(iter_time), data=str(data_time),
                         memory=torch.cuda.max_memory_allocated() / MB))
                 else:
                     print_func(log_msg.format(
-                        i, len(iterable), eta=eta_string,
+                        i, stop, eta=eta_string,
                         meters=str(self),
                         time=str(iter_time), data=str(data_time)))
-            i += 1
             end = time.time()
         total_time = time.time() - start_time
         total_time_str = str(datetime.timedelta(seconds=int(total_time)))
         print_func('{} Total time: {} ({:.4f} s / it)'.format(
-            header, total_time_str, total_time / len(iterable)))
+            header, total_time_str, total_time / max(1, stop - start)))
 
 
 def get_sha():

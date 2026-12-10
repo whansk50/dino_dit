@@ -11,7 +11,7 @@ from dit_layout_bench.config import (
     RunConfig,
     load_settings,
 )
-from dit_layout_bench.paths import RECENT_CHECKPOINT_NAME
+from dit_layout_bench.paths import RECENT_CHECKPOINT_NAME, STEP_CHECKPOINT_NAME
 
 
 def probability(value: str) -> float:
@@ -41,11 +41,6 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--output-dir", type=Path, help="overrides paths.output_dir")
     parser.add_argument("--weights-dir", type=Path, help="overrides paths.weights_dir")
-    parser.add_argument(
-        "--resume",
-        action="store_true",
-        help="use WEIGHTS_DIR/recent.pth exclusively",
-    )
     parser.add_argument("--device", help="overrides run.device")
 
 
@@ -105,7 +100,16 @@ def parser_for(action: str) -> argparse.ArgumentParser:
         description=f"{action.title()} a PubLayNet detector with a shared DiT backbone"
     )
     _add_common_arguments(parser)
+    resume_group = parser.add_mutually_exclusive_group()
+    resume_group.add_argument(
+        "--resume", action="store_true", help="use WEIGHTS_DIR/recent.pth"
+    )
     if action == "train":
+        resume_group.add_argument(
+            "--resume-step",
+            action="store_true",
+            help="resume DINO training from WEIGHTS_DIR/recent-step.pth",
+        )
         _add_training_arguments(parser)
     else:
         _add_inference_arguments(parser)
@@ -143,7 +147,13 @@ def _runtime_config(
     paths = settings["paths"]
     training = settings["training"]
     weights_dir = Path(paths["weights_dir"])
-    resume = weights_dir / RECENT_CHECKPOINT_NAME if args.resume else None
+    resume = None
+    if getattr(args, "resume_step", False):
+        if run["detector"] != "dino":
+            raise ValueError("--resume-step is only supported for DINO training")
+        resume = weights_dir / STEP_CHECKPOINT_NAME
+    elif args.resume:
+        resume = weights_dir / RECENT_CHECKPOINT_NAME
     return RunConfig(
         detector=run["detector"],
         data_root=Path(paths["data_root"]),

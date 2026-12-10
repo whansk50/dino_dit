@@ -25,7 +25,7 @@ from dit_layout_bench.checkpoint import (
     safe_torch_load,
     validate_reduced_pyramid_checkpoint,
 )
-from dit_layout_bench.paths import RECENT_CHECKPOINT_NAME
+from dit_layout_bench.paths import RECENT_CHECKPOINT_NAME, STEP_CHECKPOINT_NAME
 
 
 
@@ -79,6 +79,33 @@ def build_model_main(args, *, backbone_builder=None):
     from models.dino.dino import build_dino
 
     return build_dino(args, backbone_builder=backbone_builder)
+
+
+def _resume_position(checkpoint, args, steps_per_epoch):
+    if 'resume_iteration' not in checkpoint:
+        return checkpoint['epoch'] + 1, 0
+
+    saved_steps = checkpoint['steps_per_epoch']
+    epoch, batch = divmod(checkpoint['resume_iteration'], saved_steps)
+    saved_args = checkpoint['args']
+    if batch and (saved_steps, saved_args.batch_size, saved_args.world_size) != (
+        steps_per_epoch, args.batch_size, args.world_size,
+    ):
+        raise ValueError(
+            'Mid-epoch DINO resume requires the same steps per epoch, '
+            'per-GPU batch size, and world size.'
+        )
+    return epoch, batch
+
+
+def _save_training_checkpoint(weights, path):
+    temporary_path = path.with_suffix('.pth.tmp')
+    try:
+        torch.save(weights, temporary_path)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
 
 def main(args, integration=None):
     utils.init_distributed_mode(args)
@@ -229,10 +256,12 @@ def main(args, integration=None):
 
     # Warmup is iteration-based and completes within the first epoch so the
     # epoch-based scheduler retains its expected state and resume semantics.
-    args.warmup_iters = min(args.warmup_iters, max(0, len(data_loader_train) - 1))
+    steps_per_epoch = len(data_loader_train)
+    args.warmup_iters = min(args.warmup_iters, max(0, steps_per_epoch - 1))
     # Refuse a silently truncated "exact" step budget. Epochs are the capacity;
     # max_steps is the actual stopping point when it is non-zero.
-    epoch_step_capacity = args.epochs * len(data_loader_train)
+    epoch_step_capacity = args.epochs * steps_per_epoch
+    step_budget = args.max_steps or epoch_step_capacity
     if args.max_steps > epoch_step_capacity:
         raise ValueError(
             f"max_steps={args.max_steps} exceeds the configured epoch capacity "
@@ -259,6 +288,7 @@ def main(args, integration=None):
     output_dir = Path(args.output_dir)
     weights_dir = Path(args.weights_dir)
     weights_dir.mkdir(parents=True, exist_ok=True)
+    start_batch = 0
     if args.resume:
         if args.resume.startswith('https'):
             checkpoint = torch.hub.load_state_dict_from_url(
@@ -281,7 +311,8 @@ def main(args, integration=None):
             lr_scheduler.load_state_dict(checkpoint['lr_scheduler'])
             if 'scaler' in checkpoint:
                 scaler.load_state_dict(checkpoint['scaler'])
-            args.start_epoch = checkpoint['epoch'] + 1
+            args.start_epoch, start_batch = _resume_position(checkpoint, args, steps_per_epoch)
+            logger.info('Resuming at epoch %d, batch %d', args.start_epoch, start_batch)
 
     if (not args.resume) and args.pretrain_model_path:
         checkpoint = safe_torch_load(args.pretrain_model_path)['model']
@@ -334,7 +365,36 @@ def main(args, integration=None):
     print("Start training")
     start_time = time.time()
     best_map_holder = BestMetricHolder(use_ema=args.use_ema)
+
+    def save_recent_checkpoint(name, epoch, next_iteration):
+        weights = {
+            'model': model_without_ddp.state_dict(),
+            'optimizer': optimizer.state_dict(),
+            'lr_scheduler': lr_scheduler.state_dict(),
+            'scaler': scaler.state_dict(),
+            'epoch': epoch,
+            'resume_iteration': next_iteration,
+            'steps_per_epoch': steps_per_epoch,
+            'args': args,
+        }
+        if args.use_ema:
+            weights['ema_model'] = ema_m.module.state_dict()
+        _save_training_checkpoint(weights, weights_dir / name)
+
+    save_every_steps = getattr(args, 'save_every_steps', 0)
+
+    def checkpoint_step(epoch, next_iteration):
+        # End-of-epoch state is finalized by the scheduler and evaluation below.
+        if next_iteration % save_every_steps == 0 and next_iteration % steps_per_epoch:
+            save_recent_checkpoint(STEP_CHECKPOINT_NAME, epoch, next_iteration)
+
+    save_periodically = save_every_steps > 0 and utils.is_main_process()
+    checkpoint_callback = checkpoint_step if save_periodically else None
     for epoch in range(args.start_epoch, args.epochs):
+        epoch_start_step = epoch * steps_per_epoch
+        stop_batch = min(steps_per_epoch, step_budget - epoch_start_step)
+        if stop_batch <= start_batch:
+            break
         epoch_start_time = time.time()
         if args.distributed:
             sampler_train.set_epoch(epoch)
@@ -344,24 +404,31 @@ def main(args, integration=None):
             lr_scheduler=lr_scheduler, args=args,
             logger=(logger if args.save_log else None), ema_m=ema_m,
             scaler=scaler,
-            step_callback=getattr(integration, 'on_train_step', None))
-        completed_steps = min(
-            (epoch + 1) * len(data_loader_train),
-            args.max_steps or (epoch + 1) * len(data_loader_train),
-        )
+            step_callback=getattr(integration, 'on_train_step', None),
+            start_batch=start_batch, stop_batch=stop_batch,
+            checkpoint_callback=checkpoint_callback)
+        completed_steps = epoch_start_step + stop_batch
+        start_batch = 0
         reached_step_budget = bool(
             args.max_steps and completed_steps >= args.max_steps
         )
         train_epoch_callback = getattr(integration, 'on_train_epoch', None)
         if train_epoch_callback is not None:
             train_epoch_callback(train_stats, epoch + 1)
-        lr_scheduler.step()
+        if stop_batch == steps_per_epoch:
+            lr_scheduler.step()
                 
         should_evaluate = (
             (epoch + 1) % args.evaluate_every_epochs == 0
             or epoch + 1 == args.epochs
             or reached_step_budget
         )
+        if (
+            save_periodically
+            and not should_evaluate
+            and completed_steps % save_every_steps == 0
+        ):
+            save_recent_checkpoint(STEP_CHECKPOINT_NAME, epoch, completed_steps)
         test_stats = {}
         coco_evaluator = None
         if should_evaluate:
@@ -415,20 +482,8 @@ def main(args, integration=None):
                     'epoch': epoch,
                     'args': args,
                 }, checkpoint_path)
-        if should_evaluate:
-            weights = {
-                'model': model_without_ddp.state_dict(),
-                'optimizer': optimizer.state_dict(),
-                'lr_scheduler': lr_scheduler.state_dict(),
-                'scaler': scaler.state_dict(),
-                'epoch': epoch,
-                'args': args,
-            }
-            if args.use_ema:
-                weights['ema_model'] = ema_m.module.state_dict()
-            # A successful validation publishes exactly one deterministic
-            # resume target inside the user-selected weights directory.
-            utils.save_on_master(weights, weights_dir / RECENT_CHECKPOINT_NAME)
+        if should_evaluate and utils.is_main_process():
+            save_recent_checkpoint(RECENT_CHECKPOINT_NAME, epoch, completed_steps)
 
         log_stats.update(best_map_holder.summary())
 

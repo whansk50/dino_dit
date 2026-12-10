@@ -10,6 +10,7 @@ PROJECT_ROOT = PACKAGE_ROOT.parents[1]
 CONFIG_ROOT = PACKAGE_ROOT / "resources"
 DINO_ROOT = PACKAGE_ROOT / "_vendor" / "dino"
 RECENT_CHECKPOINT_NAME = "recent.pth"
+STEP_CHECKPOINT_NAME = "recent-step.pth"
 MLFLOW_RUN_ID_NAME = "mlflow-run-id.txt"
 
 
