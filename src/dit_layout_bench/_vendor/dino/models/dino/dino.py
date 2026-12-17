@@ -218,7 +218,7 @@ class DINO(nn.Module):
         else:
             raise NotImplementedError('Unknown fix_refpoints_hw {}'.format(self.fix_refpoints_hw))
 
-    def forward(self, samples: NestedTensor, targets:List=None):
+    def forward(self, samples: NestedTensor, targets: List = None, *, dn_max_target_boxes=None):
         """ The forward expects a NestedTensor, which consists of:
                - samples.tensor: batched images, of shape [batch_size x 3 x H x W]
                - samples.mask: a binary mask of shape [batch_size x H x W], containing 1 on padded pixels
@@ -262,7 +262,8 @@ class DINO(nn.Module):
             input_query_label, input_query_bbox, attn_mask, dn_meta =\
                 prepare_for_cdn(dn_args=(targets, self.dn_number, self.dn_label_noise_ratio, self.dn_box_noise_scale),
                                 training=self.training,num_queries=self.num_queries,num_classes=self.num_classes,
-                                hidden_dim=self.hidden_dim,label_enc=self.label_enc)
+                                hidden_dim=self.hidden_dim,label_enc=self.label_enc,
+                                max_target_boxes=dn_max_target_boxes)
         else:
             assert targets is None
             input_query_bbox = input_query_label = attn_mask = dn_meta = None
@@ -471,7 +472,15 @@ class SetCriterion(nn.Module):
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
         return loss_map[loss](outputs, targets, indices, num_boxes, **kwargs)
 
-    def forward(self, outputs, targets, return_indices=False):
+    @staticmethod
+    def box_loss_normalizer(targets, device):
+        num_boxes = sum(len(t['labels']) for t in targets)
+        count = torch.as_tensor([num_boxes], dtype=torch.float, device=device)
+        if is_dist_avail_and_initialized():
+            torch.distributed.all_reduce(count)
+        return (count / get_world_size()).clamp_min(1).item()
+
+    def forward(self, outputs, targets, return_indices=False, *, box_normalizer=None):
         """ This performs the loss computation.
         Parameters:
              outputs: dict of tensors, see the output specification of the model for the format
@@ -489,12 +498,10 @@ class SetCriterion(nn.Module):
             indices0_copy = indices
             indices_list = []
 
-        # Compute the average number of target boxes accross all nodes, for normalization purposes
-        num_boxes = sum(len(t["labels"]) for t in targets)
-        num_boxes = torch.as_tensor([num_boxes], dtype=torch.float, device=device)
-        if is_dist_avail_and_initialized():
-            torch.distributed.all_reduce(num_boxes)
-        num_boxes = torch.clamp(num_boxes / get_world_size(), min=1).item()
+        num_boxes = (
+            self.box_loss_normalizer(targets, device)
+            if box_normalizer is None else box_normalizer
+        )
 
         # Compute all the requested losses
         losses = {}

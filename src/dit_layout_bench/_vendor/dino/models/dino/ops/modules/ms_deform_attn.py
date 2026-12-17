@@ -10,8 +10,6 @@ from __future__ import absolute_import
 from __future__ import print_function
 from __future__ import division
 
-# Modified for DiTLayoutBench: CPU fallback for portable model smoke tests.
-
 import warnings
 import math
 
@@ -21,7 +19,6 @@ import torch.nn.functional as F
 from torch.nn.init import xavier_uniform_, constant_
 
 from ..functions import MSDeformAttnFunction
-from ..functions.ms_deform_attn_func import ms_deform_attn_core_pytorch
 
 
 def _is_power_of_2(n):
@@ -112,12 +109,6 @@ class MSDeformAttn(nn.Module):
         else:
             raise ValueError(
                 'Last dim of reference_points must be 2 or 4, but get {} instead.'.format(reference_points.shape[-1]))
-
-        if not value.is_cuda:
-            output = ms_deform_attn_core_pytorch(
-                value, input_spatial_shapes, sampling_locations, attention_weights
-            )
-            return self.output_proj(output)
 
         # for amp
         if value.dtype == torch.float16:

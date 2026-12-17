@@ -17,7 +17,9 @@ from util import box_ops
 import torch.nn.functional as F
 
 
-def prepare_for_cdn(dn_args, training, num_queries, num_classes, hidden_dim, label_enc):
+def prepare_for_cdn(
+    dn_args, training, num_queries, num_classes, hidden_dim, label_enc, *, max_target_boxes=None,
+):
     """
         A major difference of DINO from DN-DETR is that the author process pattern embedding pattern embedding in its detector
         forward function and use learnable tgt embedding, so we change this function a little bit.
@@ -37,11 +39,13 @@ def prepare_for_cdn(dn_args, training, num_queries, num_classes, hidden_dim, lab
         known = [torch.ones_like(t['labels']) for t in targets]
         batch_size = len(known)
         known_num = [sum(k) for k in known]
-        if int(max(known_num)) == 0:
+        # All micro-batches use the denoising layout of their full logical batch.
+        single_pad = int(max(known_num)) if max_target_boxes is None else max_target_boxes
+        if single_pad == 0:
             dn_number = 1
         else:
             if dn_number >= 100:
-                dn_number = dn_number // (int(max(known_num) * 2))
+                dn_number = dn_number // (single_pad * 2)
             elif dn_number < 1:
                 dn_number = 1
         if dn_number == 0:
@@ -66,8 +70,6 @@ def prepare_for_cdn(dn_args, training, num_queries, num_classes, hidden_dim, lab
             chosen_indice = torch.nonzero(p < (label_noise_ratio * 0.5)).view(-1)  # half of bbox prob
             new_label = torch.randint_like(chosen_indice, 0, num_classes)  # randomly put a new one here
             known_labels_expaned.scatter_(0, chosen_indice, new_label)
-        single_pad = int(max(known_num))
-
         pad_size = int(single_pad * 2 * dn_number)
         positive_idx = torch.arange(len(boxes), device=device).unsqueeze(0).repeat(dn_number, 1)
         positive_idx += (

@@ -207,6 +207,7 @@ def _effective_dino_values(
         "epochs": config.epochs,
         "max_steps": config.max_steps,
         "save_every_steps": training["save_every_steps"],
+        "gradient_accumulation_steps": detector["gradient_accumulation_steps"],
         "lr": training["detector_lr"],
         "lr_backbone": training["backbone_lr"],
         "weight_decay": training["weight_decay"],
@@ -394,7 +395,9 @@ def train(config: RunConfig) -> None:
     dino_main.main(args, integration=_build_dino_integration(config))
 
 
-def build_predictor(config: RunConfig, *, score_threshold: float = 0.5):
+def build_predictor(
+    config: RunConfig, checkpoint: Path, *, score_threshold: float = 0.5
+):
     """Load a DINO checkpoint once and return an image prediction callable."""
     _activate_dino()
     import torch
@@ -417,11 +420,11 @@ def build_predictor(config: RunConfig, *, score_threshold: float = 0.5):
     )
     from dit_layout_bench.checkpoint import load_detector_checkpoint
 
-    checkpoint = load_detector_checkpoint(
-        config.resume,
+    weights = load_detector_checkpoint(
+        checkpoint,
         expected_pyramid_channels=config.dit["pyramid_channels"],
     )
-    model.load_state_dict(checkpoint.get("model", checkpoint), strict=True)
+    model.load_state_dict(weights.get("model", weights), strict=True)
     model.to(config.device).eval()
 
     def predict_image(image_path: Path):
@@ -461,9 +464,7 @@ def build_predictor(config: RunConfig, *, score_threshold: float = 0.5):
         ):
             category_id = int(label)
             if 1 <= category_id <= 5:
-                records.append(
-                    prediction_record(image_path.stem, box, score, category_id)
-                )
+                records.append(prediction_record(box, score, category_id))
         return records
 
     return predict_image

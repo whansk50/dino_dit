@@ -463,6 +463,21 @@ class BestMetricHolder():
         res.update({f'ema_{k}':v for k,v in self.best_ema.summary().items()})
         return res
 
+    def state_dict(self) -> dict:
+        """Return the best values as plain data for training checkpoints."""
+        names = ['best_all']
+        if self.use_ema:
+            names += ['best_regular', 'best_ema']
+        return {name: getattr(self, name).summary() for name in names}
+
+    def load_state_dict(self, state: dict) -> None:
+        """Restore best values; entries absent from this run's trackers are skipped."""
+        for name, values in state.items():
+            tracker = getattr(self, name, None)
+            if tracker is not None:
+                tracker.best_res = values['best_res']
+                tracker.best_ep = values['best_ep']
+
     def __repr__(self) -> str:
         return json.dumps(self.summary(), indent=2)
 

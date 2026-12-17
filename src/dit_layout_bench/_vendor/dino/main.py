@@ -5,12 +5,13 @@ import datetime
 import json
 import random
 import time
+from itertools import islice
 from pathlib import Path
 import os, sys
 import numpy as np
 
 import torch
-from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.data import BatchSampler, DataLoader, DistributedSampler
 
 from util.get_param_dicts import get_param_dict
 from util.logger import setup_logger
@@ -81,21 +82,84 @@ def build_model_main(args, *, backbone_builder=None):
     return build_dino(args, backbone_builder=backbone_builder)
 
 
+class _ResumableBatchSampler(BatchSampler):
+    """Skip completed logical batches in the sampler, before loading images."""
+
+    start_batch = 0
+
+    def __iter__(self):
+        return islice(super().__iter__(), self.start_batch, None)
+
+    def __len__(self):
+        return super().__len__() - self.start_batch
+
+
+def _global_batch_size(args):
+    """Images per optimizer step summed over every DDP process."""
+    return args.batch_size * args.world_size
+
+
 def _resume_position(checkpoint, args, steps_per_epoch):
+    """Return the (epoch, batch) at which a resumed run continues.
+
+    A checkpoint without ``resume_iteration`` was written at an epoch end and
+    resumes at the next epoch. A mid-epoch checkpoint resumes at the batch
+    after the last completed step, which is exact only if this run draws the
+    same images for every step. The training sampler orders an epoch by
+    ``seed + epoch`` alone, and ``DistributedSampler`` hands process ``r`` the
+    indices ``r, r + W, r + 2W, ...``. The W processes' k-th batches therefore
+    form one contiguous slice of G images, G = per-GPU batch x W. Hence the
+    step contents are unchanged when the GPU count, the per-GPU batch or the
+    gradient accumulation change, provided the seed, the global batch G and
+    the steps per epoch (which DistributedSampler padding can alter) stay the
+    same. These three are required; everything else may differ.
+    """
     if 'resume_iteration' not in checkpoint:
         return checkpoint['epoch'] + 1, 0
 
     saved_steps = checkpoint['steps_per_epoch']
     epoch, batch = divmod(checkpoint['resume_iteration'], saved_steps)
+    if not batch:
+        return epoch, 0
+
     saved_args = checkpoint['args']
-    if batch and (saved_steps, saved_args.batch_size, saved_args.world_size) != (
-        steps_per_epoch, args.batch_size, args.world_size,
+    if (saved_steps, _global_batch_size(saved_args)) != (
+        steps_per_epoch, _global_batch_size(args),
     ):
         raise ValueError(
-            'Mid-epoch DINO resume requires the same steps per epoch, '
-            'per-GPU batch size, and world size.'
+            'Mid-epoch DINO resume requires the same steps per epoch and global '
+            'batch size (per-GPU batch x GPU count). Resume at an epoch boundary '
+            'to change them.'
+        )
+    if saved_args.seed != args.seed:
+        raise ValueError(
+            'Mid-epoch DINO resume requires the original seed, which fixes the '
+            'sample order of the interrupted epoch.'
         )
     return epoch, batch
+
+
+def _distributed_data_parallel(model, args, device_ids):
+    """Wrap the model in DDP with the configured options.
+
+    Gradient accumulation runs every micro-batch but the last inside
+    ``no_sync()`` (engine._gradient_sync_context). With ``static_graph=True``
+    the reducer records the graph during the first iteration and asserts when
+    that backward runs inside ``no_sync()``. This was observed with PyTorch 2.14
+    ("expect_autograd_hooks_ INTERNAL ASSERT FAILED"). static_graph is
+    therefore used only without accumulation. It is not needed for activation
+    checkpointing here, because the DiT encoder uses non-reentrant
+    checkpoints, which DDP supports without it. Without accumulation the
+    configured value is kept.
+    """
+    accumulates = getattr(args, 'gradient_accumulation_steps', 1) > 1
+    return torch.nn.parallel.DistributedDataParallel(
+        model,
+        device_ids=device_ids,
+        find_unused_parameters=args.find_unused_params,
+        gradient_as_bucket_view=args.ddp_gradient_as_bucket_view,
+        static_graph=bool(args.ddp_static_graph and not accumulates),
+    )
 
 
 def _save_training_checkpoint(weights, path):
@@ -155,6 +219,12 @@ def main(args, integration=None):
     print(args)
 
     device = torch.device(args.device)
+    accumulation = getattr(args, 'gradient_accumulation_steps', 1)
+    if accumulation < 1 or args.batch_size % accumulation:
+        raise ValueError(
+            f'DINO per-GPU batch size ({args.batch_size}) must be divisible by '
+            f'dino.gradient_accumulation_steps ({accumulation}).'
+        )
 
     # fix the seed for reproducibility
     seed = args.seed + utils.get_rank()
@@ -177,13 +247,8 @@ def main(args, integration=None):
 
     model_without_ddp = model
     if args.distributed:
-        model = torch.nn.parallel.DistributedDataParallel(
-            model,
-            device_ids=[args.gpu],
-            find_unused_parameters=args.find_unused_params,
-            gradient_as_bucket_view=args.ddp_gradient_as_bucket_view,
-            static_graph=args.ddp_static_graph,
-        )
+        model = _distributed_data_parallel(model, args, device_ids=[args.gpu])
+        logger.info('DDP static_graph: {}'.format(model.static_graph))
         model_without_ddp = model.module
     n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info('number of params:'+str(n_parameters))
@@ -219,15 +284,22 @@ def main(args, integration=None):
     dataset_train = dataset_builder(image_set='train', args=args)
     dataset_val = dataset_builder(image_set='val', args=args)
 
+    # The training order is a function of seed + epoch on every topology, so a
+    # mid-epoch resume can rebuild it and skip the completed batches (see
+    # _resume_position). On one GPU a one-replica DistributedSampler gives the
+    # same shuffled permutation as the multi-GPU sampler, without a process group.
     if args.distributed:
         sampler_train = DistributedSampler(dataset_train, seed=args.seed)
         sampler_val = DistributedSampler(dataset_val, shuffle=False)
     else:
-        sampler_train = torch.utils.data.RandomSampler(dataset_train)
+        sampler_train = DistributedSampler(
+            dataset_train, num_replicas=1, rank=0, seed=args.seed,
+        )
         sampler_val = torch.utils.data.SequentialSampler(dataset_val)
 
-    batch_sampler_train = torch.utils.data.BatchSampler(
-        sampler_train, args.batch_size, drop_last=True)
+    batch_sampler_train = _ResumableBatchSampler(
+        sampler_train, args.batch_size, drop_last=True,
+    )
 
     loader_options = {
         'collate_fn': utils.collate_fn,
@@ -289,6 +361,7 @@ def main(args, integration=None):
     weights_dir = Path(args.weights_dir)
     weights_dir.mkdir(parents=True, exist_ok=True)
     start_batch = 0
+    resume_best_metric = None
     if args.resume:
         if args.resume.startswith('https'):
             checkpoint = torch.hub.load_state_dict_from_url(
@@ -312,6 +385,8 @@ def main(args, integration=None):
             if 'scaler' in checkpoint:
                 scaler.load_state_dict(checkpoint['scaler'])
             args.start_epoch, start_batch = _resume_position(checkpoint, args, steps_per_epoch)
+            # Checkpoints written before best-value tracking start from the initial value.
+            resume_best_metric = checkpoint.get('best_metric')
             logger.info('Resuming at epoch %d, batch %d', args.start_epoch, start_batch)
 
     if (not args.resume) and args.pretrain_model_path:
@@ -365,8 +440,20 @@ def main(args, integration=None):
     print("Start training")
     start_time = time.time()
     best_map_holder = BestMetricHolder(use_ema=args.use_ema)
+    if resume_best_metric is not None:
+        # A resumed run continues the same training, so best_*.pth is only
+        # replaced by a result better than every earlier evaluation.
+        best_map_holder.load_state_dict(resume_best_metric)
 
     def save_recent_checkpoint(name, epoch, next_iteration):
+        """Write recent.pth or recent-step.pth, the only files training resumes from.
+
+        Each holds everything the resume path above reads back: model (and
+        EMA) weights, optimizer, LR scheduler and AMP scaler states, the
+        completed epoch, the global step to continue from with the steps per
+        epoch that locate it, the best evaluation values, and the args whose
+        seed and batch geometry _resume_position checks.
+        """
         weights = {
             'model': model_without_ddp.state_dict(),
             'optimizer': optimizer.state_dict(),
@@ -375,17 +462,34 @@ def main(args, integration=None):
             'epoch': epoch,
             'resume_iteration': next_iteration,
             'steps_per_epoch': steps_per_epoch,
+            'best_metric': best_map_holder.state_dict(),
             'args': args,
         }
         if args.use_ema:
             weights['ema_model'] = ema_m.module.state_dict()
         _save_training_checkpoint(weights, weights_dir / name)
 
+    def save_best_checkpoint(name, model_state, epoch):
+        """Write best_regular.pth or best_ema.pth, the weights of a best evaluation.
+
+        Best files are read for their model weights only (prediction); a run
+        never resumes from them. Optimizer, scheduler and scaler states are
+        therefore left out: under AdamW they are twice the parameter count, so
+        a best file is about a third of a training checkpoint. The epoch and
+        args record which training produced the weights.
+        """
+        _save_training_checkpoint(
+            {'model': model_state, 'epoch': epoch, 'args': args},
+            weights_dir / name,
+        )
+
     save_every_steps = getattr(args, 'save_every_steps', 0)
 
     def checkpoint_step(epoch, next_iteration):
-        # End-of-epoch state is finalized by the scheduler and evaluation below.
-        if next_iteration % save_every_steps == 0 and next_iteration % steps_per_epoch:
+        # The save interval restarts at every epoch; resume_iteration stays global.
+        epoch_step = next_iteration - epoch * steps_per_epoch
+        # The end-of-epoch state is saved below, after the scheduler step and evaluation.
+        if epoch_step % save_every_steps == 0 and epoch_step < steps_per_epoch:
             save_recent_checkpoint(STEP_CHECKPOINT_NAME, epoch, next_iteration)
 
     save_periodically = save_every_steps > 0 and utils.is_main_process()
@@ -396,8 +500,9 @@ def main(args, integration=None):
         if stop_batch <= start_batch:
             break
         epoch_start_time = time.time()
-        if args.distributed:
-            sampler_train.set_epoch(epoch)
+        sampler_train.set_epoch(epoch)
+        # Completed batches are skipped in the sampler, before images load.
+        batch_sampler_train.start_batch = start_batch
         train_stats = train_one_epoch(
             model, criterion, data_loader_train, optimizer, device, epoch,
             args.clip_max_norm, wo_class_error=wo_class_error,
@@ -406,7 +511,7 @@ def main(args, integration=None):
             scaler=scaler,
             step_callback=getattr(integration, 'on_train_step', None),
             start_batch=start_batch, stop_batch=stop_batch,
-            checkpoint_callback=checkpoint_callback)
+            checkpoint_callback=checkpoint_callback, steps_per_epoch=steps_per_epoch)
         completed_steps = epoch_start_step + stop_batch
         start_batch = 0
         reached_step_budget = bool(
@@ -423,12 +528,6 @@ def main(args, integration=None):
             or epoch + 1 == args.epochs
             or reached_step_budget
         )
-        if (
-            save_periodically
-            and not should_evaluate
-            and completed_steps % save_every_steps == 0
-        ):
-            save_recent_checkpoint(STEP_CHECKPOINT_NAME, epoch, completed_steps)
         test_stats = {}
         coco_evaluator = None
         if should_evaluate:
@@ -444,16 +543,10 @@ def main(args, integration=None):
                 evaluation_callback(test_stats, coco_evaluator, args)
             map_regular = test_stats['coco_eval_bbox'][0]
             _isbest = best_map_holder.update(map_regular, epoch, is_ema=False)
-            if _isbest:
-                checkpoint_path = weights_dir / 'best_regular.pth'
-                utils.save_on_master({
-                    'model': model_without_ddp.state_dict(),
-                    'optimizer': optimizer.state_dict(),
-                    'lr_scheduler': lr_scheduler.state_dict(),
-                    'scaler': scaler.state_dict(),
-                    'epoch': epoch,
-                    'args': args,
-                }, checkpoint_path)
+            if _isbest and utils.is_main_process():
+                save_best_checkpoint(
+                    'best_regular.pth', model_without_ddp.state_dict(), epoch,
+                )
         log_stats = {
             **{f'train_{k}': v for k, v in train_stats.items()},
             **{f'test_{k}': v for k, v in test_stats.items()},
@@ -472,18 +565,15 @@ def main(args, integration=None):
             log_stats.update({f'ema_test_{k}': v for k,v in ema_test_stats.items()})
             map_ema = ema_test_stats['coco_eval_bbox'][0]
             _isbest = best_map_holder.update(map_ema, epoch, is_ema=True)
-            if _isbest:
-                checkpoint_path = weights_dir / 'best_ema.pth'
-                utils.save_on_master({
-                    'model': ema_m.module.state_dict(),
-                    'optimizer': optimizer.state_dict(),
-                    'lr_scheduler': lr_scheduler.state_dict(),
-                    'scaler': scaler.state_dict(),
-                    'epoch': epoch,
-                    'args': args,
-                }, checkpoint_path)
+            if _isbest and utils.is_main_process():
+                save_best_checkpoint('best_ema.pth', ema_m.module.state_dict(), epoch)
         if should_evaluate and utils.is_main_process():
             save_recent_checkpoint(RECENT_CHECKPOINT_NAME, epoch, completed_steps)
+        if save_periodically:
+            # recent-step.pth always holds the newest training state, so it is
+            # refreshed at every epoch end too. Saved after evaluation, it then
+            # matches recent.pth, best evaluation values included.
+            save_recent_checkpoint(STEP_CHECKPOINT_NAME, epoch, completed_steps)
 
         log_stats.update(best_map_holder.summary())
 

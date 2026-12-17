@@ -22,30 +22,85 @@ _CATEGORY_COLORS = {
 
 
 def prediction_record(
-    image_id: str | int,
     box_xyxy: Any,
     score: float,
     category_id: int,
 ) -> dict[str, Any]:
+    """One box predicted for one image, in original-image coordinates.
+
+    The record does not name its image: the caller knows which image it asked
+    for and assigns the result ``image_id`` itself (see ``coco_annotation``).
+    """
     if category_id not in PUBLAYNET_CATEGORIES:
         raise ValueError(f"Invalid PubLayNet prediction category: {category_id}")
     return {
-        "image_id": image_id,
         "box_xyxy": box_xyxy.tolist(),
         "score": float(score),
         "category_id": category_id,
     }
 
 
+def coco_image(image_id: int, image_path: str | Path) -> dict[str, Any]:
+    """Describe one input image as a PubLayNet/COCO ``images`` entry.
+
+    ``file_name`` keeps the input file name so a separately managed evaluation
+    can match this image with the same file in a ground-truth annotation file.
+    """
+    from PIL import Image
+
+    image_path = Path(image_path)
+    with Image.open(image_path) as image:
+        width, height = image.size
+    return {
+        "id": image_id,
+        "file_name": image_path.name,
+        "width": width,
+        "height": height,
+    }
+
+
+def coco_annotation(
+    annotation_id: int, image_id: int, prediction: dict[str, Any]
+) -> dict[str, Any]:
+    """Convert one backend prediction to a PubLayNet/COCO ``annotations`` entry.
+
+    Detection only: no ``segmentation`` is produced. ``score`` is the one field
+    a ground-truth annotation does not have.
+    """
+    x1, y1, x2, y2 = (float(value) for value in prediction["box_xyxy"])
+    width, height = x2 - x1, y2 - y1
+    return {
+        "id": annotation_id,
+        "image_id": image_id,
+        "category_id": int(prediction["category_id"]),
+        "bbox": [x1, y1, width, height],
+        "area": width * height,
+        "iscrowd": 0,
+        "score": float(prediction["score"]),
+    }
+
+
+def coco_categories() -> list[dict[str, Any]]:
+    """Return the PubLayNet ``categories`` entries."""
+    return [
+        {"id": category_id, "name": name}
+        for category_id, name in PUBLAYNET_CATEGORIES.items()
+    ]
+
+
 def collect_image_paths(path: str | Path) -> list[Path]:
-    """Return one image or the directly contained images in stable order."""
+    """Return one image or the directly contained images in stable order.
+
+    A path with an image extension names one image; any other path names a
+    directory.
+    """
     path = Path(path)
-    if path.is_file():
-        if path.suffix.lower() not in IMAGE_EXTENSIONS:
-            raise ValueError(f"Unsupported image extension: {path.suffix or '<none>'}")
+    if path.suffix.lower() in IMAGE_EXTENSIONS:
+        if not path.is_file():
+            raise FileNotFoundError(f"Image not found: {path}")
         return [path]
     if not path.is_dir():
-        raise FileNotFoundError(f"Image input not found: {path}")
+        raise FileNotFoundError(f"Image directory not found: {path}")
     images = sorted(
         candidate
         for candidate in path.iterdir()

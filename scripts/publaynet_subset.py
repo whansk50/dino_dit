@@ -1,4 +1,4 @@
-"""Shared PubLayNet subset utilities for runtime validation scripts."""
+"""Create disjoint PubLayNet screening splits from the original training split."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import random
-import tempfile
 from typing import Any
 
 
@@ -183,19 +182,6 @@ def create_publaynet_tuning_subset(
         json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
     )
     temporary_manifest.replace(manifest_path)
-
-
-def prepare_empty_work_dir(requested: Path | None, *, prefix: str) -> tuple[Path, bool]:
-    """Return an empty artifact directory and whether it is temporary."""
-    if requested is None:
-        return Path(tempfile.mkdtemp(prefix=prefix)), True
-    requested = requested.resolve()
-    if requested.exists() and not requested.is_dir():
-        raise ValueError(f"--work-dir must be a directory: {requested}")
-    if requested.exists() and any(requested.iterdir()):
-        raise ValueError(f"--work-dir must be empty: {requested}")
-    requested.mkdir(parents=True, exist_ok=True)
-    return requested, False
 
 
 def main(argv: list[str] | None = None) -> None:

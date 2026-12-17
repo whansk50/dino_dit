@@ -151,6 +151,12 @@ def validate_settings(settings: Mapping[str, Any]) -> None:
             raise ValueError("training.save_every_steps must be non-negative")
         _validate_dino(settings["dino"])
         dino = settings["dino"]
+        accumulation = dino["gradient_accumulation_steps"]
+        if type(accumulation) is not int or accumulation < 1:
+            raise ValueError("dino.gradient_accumulation_steps must be a positive integer")
+        # Divisibility depends on the GPU count, which only the training entry
+        # point knows: see validate_per_process_batch.
+
         # StepLR repeats every step_size; reject runs where an unintended
         # second drop would affect later training epochs.
         if (
@@ -165,3 +171,26 @@ def validate_settings(settings: Mapping[str, Any]) -> None:
         _validate_cascade_rcnn(settings["cascade_rcnn"])
     else:
         raise ValueError(f"Unsupported run.detector: {detector!r}")
+
+
+def validate_per_process_batch(
+    detector: str, detector_settings: Mapping[str, Any], per_process_batch: int
+) -> None:
+    """Reject a per-GPU batch that DINO cannot split into equal micro-batches.
+
+    Each DDP process splits its own batch into
+    ``dino.gradient_accumulation_steps`` micro-batches, so the per-GPU batch,
+    not the global one, must be divisible. Example: a global batch of 6 on two
+    GPUs gives 3 per GPU, which accumulation 2 cannot split. Checking here,
+    before any process is launched, reports the error once instead of after
+    every worker has started. Other detectors do not accumulate.
+    """
+    if detector != "dino":
+        return
+    accumulation = detector_settings["gradient_accumulation_steps"]
+    if per_process_batch % accumulation:
+        raise ValueError(
+            f"per-GPU batch size {per_process_batch} (training.batch_size divided "
+            "by the GPU count) must be divisible by "
+            f"dino.gradient_accumulation_steps={accumulation}"
+        )

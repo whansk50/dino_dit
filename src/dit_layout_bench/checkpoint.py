@@ -39,12 +39,18 @@ def sha256_file(path: str | Path) -> str:
     return digest.hexdigest()
 
 
-def safe_torch_load(path: str | Path) -> object:
+def safe_torch_load(path: str | Path, *, mmap: bool = False) -> object:
     """Load legacy UniLM checkpoints while keeping PyTorch's safe unpickler.
 
     Official DiT checkpoints contain training metadata represented by NumPy
     scalars and ``argparse.Namespace``. PyTorch 2.6+ rejects those metadata
     types by default even though the model tensors themselves are safe.
+
+    With ``mmap=True`` tensor storages are memory-mapped instead of read, so
+    only the bytes a caller actually touches are loaded from disk. This needs
+    the zip format that ``torch.save`` writes by default. The file stays
+    mapped while any loaded tensor is alive; on Windows a mapped file cannot be
+    replaced, so callers must drop the result before the file is rewritten.
     """
     numpy_core = np._core if hasattr(np, "_core") else np.core
     safe_globals = [
@@ -55,7 +61,9 @@ def safe_torch_load(path: str | Path) -> object:
         argparse.Namespace,
     ]
     with torch.serialization.safe_globals(safe_globals):
-        return torch.load(Path(path), map_location="cpu", weights_only=True)
+        return torch.load(
+            Path(path), map_location="cpu", weights_only=True, mmap=mmap
+        )
 
 
 def validate_reduced_pyramid_checkpoint(
@@ -95,10 +103,15 @@ def validate_reduced_pyramid_checkpoint(
 
 
 def load_detector_checkpoint(
-    path: str | Path, *, expected_pyramid_channels: int
+    path: str | Path, *, expected_pyramid_channels: int, mmap: bool = False
 ) -> object:
-    """Load a detector checkpoint and validate its shared pyramid contract."""
-    checkpoint = safe_torch_load(path)
+    """Load a detector checkpoint and validate its shared pyramid contract.
+
+    ``mmap`` is passed to ``safe_torch_load``. The validation reads only the
+    shape of one projection weight, so a memory-mapped load validates without
+    reading the tensor data.
+    """
+    checkpoint = safe_torch_load(path, mmap=mmap)
     validate_reduced_pyramid_checkpoint(
         checkpoint, expected_channels=expected_pyramid_channels
     )

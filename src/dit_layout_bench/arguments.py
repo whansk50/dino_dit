@@ -39,12 +39,21 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="KEY=VALUE",
         help="YAML-style overrides, e.g. dino.num_queries=500 training.epochs=24",
     )
-    parser.add_argument("--output-dir", type=Path, help="overrides paths.output_dir")
-    parser.add_argument("--weights-dir", type=Path, help="overrides paths.weights_dir")
     parser.add_argument("--device", help="overrides run.device")
 
 
 def _add_training_arguments(parser: argparse.ArgumentParser) -> None:
+    resume_group = parser.add_mutually_exclusive_group()
+    resume_group.add_argument(
+        "--resume", action="store_true", help="use WEIGHTS_DIR/recent.pth"
+    )
+    resume_group.add_argument(
+        "--resume-step",
+        action="store_true",
+        help="resume DINO training from WEIGHTS_DIR/recent-step.pth",
+    )
+    parser.add_argument("--output-dir", type=Path, help="overrides paths.output_dir")
+    parser.add_argument("--weights-dir", type=Path, help="overrides paths.weights_dir")
     parser.add_argument("--data-root", type=Path, help="overrides paths.data_root")
     parser.add_argument("--pretrained", type=Path, help="self-supervised DiT checkpoint")
     parser.add_argument("--seed", type=int, help="overrides run.seed")
@@ -73,23 +82,35 @@ def _add_training_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _add_inference_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--image",
+        "--checkpoint",
         type=Path,
         required=True,
-        help="an image file or a directory containing images",
+        help="detector checkpoint file whose model weights are used for prediction",
+    )
+    parser.add_argument(
+        "--images",
+        type=Path,
+        required=True,
+        help=(
+            "a path with an image extension is one image; any other path is a "
+            "directory whose images are all predicted"
+        ),
     )
     parser.add_argument("--score-threshold", type=probability)
-    parser.add_argument("--json-output", type=Path)
     parser.add_argument(
-        "--visualization-dir",
+        "--json-output",
         type=Path,
-        help="defaults to OUTPUT_DIR/inference",
+        help="COCO detection result path; defaults to result.json next to --images",
     )
     parser.add_argument(
-        "--visualize",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="save images with predicted boxes (default: enabled)",
+        "--draw-boxes-to",
+        type=Path,
+        metavar="DIR",
+        help=(
+            "draw the predicted boxes on each input image and save the copies in "
+            "DIR under the input file names; DIR must differ from the input "
+            "image directory. Without it no images are drawn"
+        ),
     )
 
 
@@ -100,16 +121,7 @@ def parser_for(action: str) -> argparse.ArgumentParser:
         description=f"{action.title()} a PubLayNet detector with a shared DiT backbone"
     )
     _add_common_arguments(parser)
-    resume_group = parser.add_mutually_exclusive_group()
-    resume_group.add_argument(
-        "--resume", action="store_true", help="use WEIGHTS_DIR/recent.pth"
-    )
     if action == "train":
-        resume_group.add_argument(
-            "--resume-step",
-            action="store_true",
-            help="resume DINO training from WEIGHTS_DIR/recent-step.pth",
-        )
         _add_training_arguments(parser)
     else:
         _add_inference_arguments(parser)
@@ -141,8 +153,14 @@ def _apply_cli_overrides(
 
 
 def _runtime_config(
-    settings: dict[str, Any], args: argparse.Namespace
+    settings: dict[str, Any], args: argparse.Namespace, *, inference: bool
 ) -> RunConfig:
+    """Build the RunConfig for one root script from merged settings.
+
+    Training resolves the resume checkpoint from the CLI flags. Inference
+    keeps only what prediction reads: the DiT pretrained path and training
+    AMP are cleared because --checkpoint and run.eval_amp replace them.
+    """
     run = settings["run"]
     paths = settings["paths"]
     training = settings["training"]
@@ -152,13 +170,20 @@ def _runtime_config(
         if run["detector"] != "dino":
             raise ValueError("--resume-step is only supported for DINO training")
         resume = weights_dir / STEP_CHECKPOINT_NAME
-    elif args.resume:
+    elif getattr(args, "resume", False):
         resume = weights_dir / RECENT_CHECKPOINT_NAME
+    # Inference takes every detector weight, backbone included, from
+    # --checkpoint, so the self-supervised DiT checkpoint is never loaded.
+    use_pretrained = bool(paths["pretrained"]) and not inference
+    # run.amp is training-time mixed precision; prediction uses run.eval_amp
+    # only. Clearing it keeps a training-only setting out of inference checks
+    # such as the Flash SDPA requirement in RunConfig.validate.
+    use_training_amp = bool(run["amp"]) and not inference
     return RunConfig(
         detector=run["detector"],
         data_root=Path(paths["data_root"]),
         output_dir=Path(paths["output_dir"]),
-        pretrained=Path(paths["pretrained"]) if paths["pretrained"] else None,
+        pretrained=Path(paths["pretrained"]) if use_pretrained else None,
         weights_dir=weights_dir,
         device=run["device"],
         seed=run["seed"],
@@ -167,25 +192,30 @@ def _runtime_config(
         epochs=training["epochs"],
         max_steps=training["max_steps"],
         resume=resume,
-        amp=run["amp"],
+        amp=use_training_amp,
         eval_amp=run["eval_amp"],
         settings=settings,
     )
 
 
 def build_config(
-    args: argparse.Namespace, *, require_data: bool, require_cuda: bool = False
+    args: argparse.Namespace,
+    *,
+    require_data: bool,
+    require_cuda: bool = False,
+    inference: bool = False,
 ) -> RunConfig:
     settings = load_settings(args.config, args.options, detector=args.detector)
     _apply_cli_overrides(settings, args)
     paths = settings["paths"]
     if require_data and not paths["data_root"]:
         raise ValueError("Set PubLayNet path with --data-root or paths.data_root")
-    if not paths["weights_dir"]:
+    # Training writes and resumes checkpoints there; inference reads --checkpoint.
+    if not inference and not paths["weights_dir"]:
         raise ValueError(
             "Set a checkpoint directory with --weights-dir or paths.weights_dir"
         )
-    config = _runtime_config(settings, args)
+    config = _runtime_config(settings, args, inference=inference)
     config.validate(require_data=require_data, require_cuda=require_cuda)
     return config
 
@@ -195,21 +225,21 @@ def validated_config(
     args,
     *,
     require_data: bool,
-    training: bool = False,
     require_pretrained: bool = False,
-    require_resume: bool = False,
     require_cuda: bool = False,
+    inference: bool = False,
 ) -> RunConfig:
     try:
         config = build_config(
-            args, require_data=require_data, require_cuda=require_cuda
+            args,
+            require_data=require_data,
+            require_cuda=require_cuda,
+            inference=inference,
         )
         if require_pretrained and config.pretrained is None and config.resume is None:
             raise ValueError(
                 "New training requires --pretrained or paths.pretrained in the config"
             )
-        if require_resume and config.resume is None:
-            raise ValueError("This command requires --resume")
         return config
     except (FileNotFoundError, ValueError) as error:
         parser.error(str(error))

@@ -4,6 +4,7 @@ Train and eval functions used in main.py
 """
 # Modified for DiTLayoutBench: explicit per-training-step metric callback.
 
+import contextlib
 import math
 import os
 import sys
@@ -19,19 +20,133 @@ from datasets.coco_eval import CocoEvaluator
 from datasets.panoptic_eval import PanopticEvaluator
 
 
+def _forward_losses(model, criterion, samples, targets, device, args, *,
+                    box_normalizer, dn_max_target_boxes):
+    """Run one micro-batch forward and return its loss terms and weighted loss.
+
+    ``box_normalizer`` and ``dn_max_target_boxes`` describe the global batch
+    (see _accumulate_batch_gradients), so this micro-batch's loss is its exact
+    share of the global batch loss. Denoising queries need the targets;
+    without denoising the model sees images only, as in upstream DINO.
+    """
+    samples = samples.to(device, non_blocking=args.data_non_blocking)
+    targets = [
+        {key: value.to(device, non_blocking=args.data_non_blocking) for key, value in target.items()}
+        for target in targets
+    ]
+    with torch.amp.autocast(
+        device_type=device.type,
+        dtype=torch.float16,
+        enabled=bool(args.amp and device.type == "cuda"),
+    ):
+        if getattr(args, 'use_dn', False):
+            outputs = model(samples, targets, dn_max_target_boxes=dn_max_target_boxes)
+        else:
+            outputs = model(samples)
+        loss_dict = criterion(outputs, targets, box_normalizer=box_normalizer)
+        weights = criterion.weight_dict
+        loss = sum(value * weights[name] for name, value in loss_dict.items() if name in weights)
+    return loss_dict, loss
+
+
+def _backward(loss, loss_dict, scaler):
+    """Stop on a non-finite loss, otherwise backpropagate it (AMP-scaled if enabled)."""
+    loss_value = loss.detach().item()
+    if not math.isfinite(loss_value):
+        print(f"Loss is {loss_value}, stopping training")
+        print(loss_dict)
+        sys.exit(1)
+    (scaler.scale(loss) if scaler is not None else loss).backward()
+
+
+def _global_max_target_boxes(targets, device):
+    """Return the largest per-image box count in the global batch.
+
+    prepare_for_cdn derives the denoising layout from this count: the padded
+    queries per image and the number of denoising groups. Padded queries
+    attend inside their group, so the count changes the outputs. Taking the
+    maximum over every DDP process gives all processes and micro-batches the
+    layout of the global batch. The loss then stays the same however the
+    global batch is split over GPUs and micro-batches.
+    """
+    count = torch.as_tensor(
+        [max(len(target['labels']) for target in targets)], device=device,
+    )
+    if utils.is_dist_avail_and_initialized():
+        torch.distributed.all_reduce(count, op=torch.distributed.ReduceOp.MAX)
+    return int(count.item())
+
+
+def _gradient_sync_context(model, synchronize):
+    """Return a context that lets DDP all-reduce gradients only when told to.
+
+    DDP all-reduces gradients in every backward pass whose forward ran outside
+    ``no_sync()``. Running all but the last micro-batch inside it keeps their
+    gradients local and summed. The last backward then all-reduces the total
+    once. Averaging over processes is linear, so the result equals reducing
+    every micro-batch, with one all-reduce instead of one per micro-batch. A
+    single-GPU run has no DDP wrapper and nothing to synchronize.
+    """
+    if synchronize or not isinstance(model, torch.nn.parallel.DistributedDataParallel):
+        return contextlib.nullcontext()
+    return model.no_sync()
+
+
+def _accumulate_batch_gradients(model, criterion, samples, targets, device, args, scaler):
+    """Accumulate one optimizer step's gradients over equal micro-batches.
+
+    This is the only training-step path: one micro-batch when
+    ``gradient_accumulation_steps`` is 1. The loss denominator (boxes in the
+    global batch) and the denoising layout are fixed for the global batch
+    before the split. Every micro-batch loss is then a share of the global
+    loss, and summing their gradients gives the gradient of one undivided
+    global batch. Loss normalization and denoising layout therefore do not
+    depend on how many GPUs or micro-batches the environment uses. Image
+    padding does: each process pads to the largest image in its own batch.
+    Returns the loss terms summed over micro-batches, with averaged
+    diagnostics, for logging.
+    """
+    accumulation = getattr(args, 'gradient_accumulation_steps', 1)
+    micro_batch_size = len(targets) // accumulation
+    # Preserve the global batch's loss denominator, denoising layout and image masks.
+    box_normalizer = criterion.box_loss_normalizer(targets, device)
+    dn_max_target_boxes = (
+        _global_max_target_boxes(targets, device)
+        if getattr(args, 'use_dn', False) else None
+    )
+    totals = {}
+    for start in range(0, len(targets), micro_batch_size):
+        part = slice(start, start + micro_batch_size)
+        is_last = start + micro_batch_size >= len(targets)
+        mask = samples.mask[part] if samples.mask is not None else None
+        # no_sync() must cover the forward as well: DDP decides at forward time.
+        with _gradient_sync_context(model, synchronize=is_last):
+            loss_dict, loss = _forward_losses(
+                model, criterion, utils.NestedTensor(samples.tensors[part], mask),
+                targets[part], device, args,
+                box_normalizer=box_normalizer, dn_max_target_boxes=dn_max_target_boxes,
+            )
+            # Each loss already uses the global normalizer. Sum the gradients.
+            _backward(loss, loss_dict, scaler)
+        for name, value in loss_dict.items():
+            totals[name] = totals.get(name, 0) + value.detach()
+        del loss, loss_dict
+    for name in totals:
+        # These diagnostics are per-micro-batch averages, not additive losses.
+        if name == 'class_error' or name.startswith('cardinality_error'):
+            totals[name] /= accumulation
+    return totals
+
+
 def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     data_loader: Iterable, optimizer: torch.optim.Optimizer,
                     device: torch.device, epoch: int, max_norm: float = 0, 
                     wo_class_error=False, lr_scheduler=None, args=None, logger=None,
                     ema_m=None, scaler=None, step_callback=None, *,
-                    start_batch=0, stop_batch=None, checkpoint_callback=None):
+                    start_batch=0, stop_batch=None, checkpoint_callback=None,
+                    steps_per_epoch=None):
     if scaler is None:
         raise ValueError("train_one_epoch requires a persistent GradScaler")
-
-    try:
-        need_tgt_for_training = args.use_dn
-    except:
-        need_tgt_for_training = False
 
     model.train()
     criterion.train()
@@ -42,7 +157,8 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     header = 'Epoch: [{}]'.format(epoch)
     print_freq = 10
 
-    steps_per_epoch = len(data_loader)
+    if steps_per_epoch is None:
+        steps_per_epoch = len(data_loader)
     epoch_start_step = epoch * steps_per_epoch
     if stop_batch is None:
         stop_batch = steps_per_epoch
@@ -56,6 +172,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     batches = metric_logger.log_every(
         data_loader, print_freq, header, logger=logger, start=start_batch, stop=stop_batch,
     )
+    amp_scaler = scaler if args.amp else None
     for batch_index, (samples, targets) in enumerate(batches, start_batch):
         global_step = epoch_start_step + batch_index
         if epoch == 0 and args.warmup_iters > 0 and batch_index <= args.warmup_iters:
@@ -65,30 +182,12 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                 group['lr'] = group['initial_lr'] * factor
 
         optimizer.zero_grad(set_to_none=True)
-        samples = samples.to(device, non_blocking=args.data_non_blocking)
         processed_images += int(samples.tensors.shape[0])
-        targets = [
-            {
-                key: value.to(device, non_blocking=args.data_non_blocking)
-                for key, value in target.items()
-            }
-            for target in targets
-        ]
-
-        with torch.amp.autocast(
-            device_type=device.type,
-            dtype=torch.float16,
-            enabled=bool(args.amp and device.type == "cuda"),
-        ):
-            if need_tgt_for_training:
-                outputs = model(samples, targets)
-            else:
-                outputs = model(samples)
-        
-            loss_dict = criterion(outputs, targets)
-            weight_dict = criterion.weight_dict
-
-            losses = sum(loss_dict[k] * weight_dict[k] for k in loss_dict.keys() if k in weight_dict)
+        # Forward and backward of every micro-batch; gradients are ready below.
+        loss_dict = _accumulate_batch_gradients(
+            model, criterion, samples, targets, device, args, amp_scaler,
+        )
+        weight_dict = criterion.weight_dict
 
         should_sync_metrics = (
             batch_index % print_freq == 0
@@ -108,26 +207,14 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
 
         loss_value = losses_reduced_scaled.item()
 
-        local_loss_value = losses.detach().item()
-        if not math.isfinite(local_loss_value):
-            print("Loss is {}, stopping training".format(local_loss_value))
-            print(loss_dict)
-            sys.exit(1)
-
-
-        # amp backward function
-        if args.amp:
-            scaler.scale(losses).backward()
-            if max_norm > 0:
+        if max_norm > 0:
+            if amp_scaler is not None:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+        if amp_scaler is not None:
             scaler.step(optimizer)
             scaler.update()
         else:
-            # original backward function
-            losses.backward()
-            if max_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
             optimizer.step()
 
         if args.use_ema:

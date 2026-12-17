@@ -20,8 +20,6 @@ shared 256-channel P2/P3/P4/P5 (stride 4/8/16/32)
 두 backend는 같은 PubLayNet category, 입력 전처리, backbone checkpoint loader,
 optimizer parameter group, prediction JSON 형식과 MLflow 기록 계약을 사용한다.
 
-실험 기획을 코드에 반영한 이유, 선택한 로직과 남은 제약은
-[`IMPLEMENTATION_REPORT.md`](IMPLEMENTATION_REPORT.md)에 정리되어 있다.
 학습과 추론 시에는 한 backend만 lazy import한다.
 
 ## 지원 범위
@@ -32,7 +30,6 @@ optimizer parameter group, prediction JSON 형식과 MLflow 기록 계약을 사
 | 로컬 multi-GPU DDP (`--devices`) | 지원 | 지원 |
 | FP16 AMP | 지원 | 지원 |
 | DiT activation checkpointing | 지원 | 지원 |
-| fresh/resume subset validator | `validate_dino_training.py` | `validate_cascade_training.py` |
 | 추가 runtime 의존성 | vendored deformable-attention CUDA op | PyTorch/CUDA 호환 Detectron2 |
 
 학습과 추론 공개 진입점은 CUDA 전용이며, backend 의존성을 MLflow run 생성 전에
@@ -42,27 +39,22 @@ optimizer parameter group, prediction JSON 형식과 MLflow 기록 계약을 사
 
 ## 설치
 
-Python 3.10 이상과 PyTorch 2.3 이상이 필요하다. 공통 의존성과 테스트 의존성을
-editable mode로 설치한다.
+Python 3.10 이상과 PyTorch 2.3 이상이 필요하다. 의존성을 editable mode로 설치한다.
 
 ```bash
 cd /path/to/dino_dit
-python -m pip install -e ".[test]"
+python -m pip install -e .
 ```
 
-validator는 checkout의 `src/`를 직접 bootstrap하므로 editable 설치 여부와 관계없이
-실행할 수 있다. 실제 학습과 추론 진입점은 위 설치를 권장한다.
-
-DINO를 사용할 때는 현재 PyTorch/CUDA 환경에서 vendored multi-scale deformable
-attention extension을 빌드한다.
+DINO를 사용하는 경우 현재 PyTorch/CUDA 환경에서 vendored multi-scale deformable attention extension을 빌드한다.
 
 ```bash
 bash scripts/build_dino_ops.sh
 ```
 
-Cascade R-CNN을 사용할 때는 현재 PyTorch/CUDA ABI와 맞는 Detectron2를 별도로
+Cascade R-CNN을 사용하는 경우 현재 PyTorch/CUDA ABI와 맞는 Detectron2를 별도로
 설치해야 한다. Detectron2는 `requirements.txt`나 `pyproject.toml`에서 임의 버전으로
-고정하지 않는다. Cascade만 실행한다면 DINO CUDA op 빌드는 필요하지 않다.
+고정하지 않는다. Cascade R-CNN만 실행한다면 DINO CUDA op 빌드는 필요하지 않다.
 
 ## PubLayNet 데이터
 
@@ -135,8 +127,9 @@ backend 기본 YAML → --config YAML → --options KEY=VALUE → 전용 CLI fla
 ```
 
 알 수 없는 key, 기본값과 타입이 다른 값, 선택한 `--detector`와 config의
-`run.detector`가 다른 경우는 거부한다. 새 실험은 해당 backend config를 복사해
-버전 관리하고, 일회성 변경에만 `--options`를 사용하는 것을 권장한다.
+`run.detector`가 다른 경우는 거부한다.
+
+새 실험은 해당 backend config를 복사해 버전 관리하고, 일회성 변경에만 `--options`를 사용하는 것을 권장한다.
 
 ```bash
 python train.py \
@@ -184,10 +177,14 @@ python train.py \
 여전히 epoch 경계에서 진행되므로 partial-epoch exact resume는 지원하지 않는다.
 
 ### DINO encoder ablation
-
-`dino.encoder_enabled`로 DINO의 deformable encoder layer를 켜거나 끌 수 있다.
-기본값은 `true`이며 `dino.enc_layers`에 지정한 layer 수를 사용한다. `false`이면
-런타임 layer 수를 0으로 전달해 encoder를 identity로 만든다.
+- 일반적인 decoder-only detector가 아니라 DINO encoder layer의 기여만 비교하는 ablation
+- `dino.encoder_enabled`로 DINO의 deformable encoder layer를 ON/OFF
+  - default: `true`
+  - `true`이면 `dino.enc_layers`에 지정한 layer 수를 사용
+  - `false`이면 런타임 layer 수를 0으로 전달해 encoder를 identity로 만듦
+- deformable encoder layer 사용 이유
+  - 일반적인 self-attention은 모든 토큰이 다른 모든 토큰을 보기 때문에 연산량이 많아지게 되는데, 이를 효율적인 연산을 가능하도록 하기 위해서 적용하게 됨
+  - 층 별 계산된 정보를 섞어 다양한 해상도에 대한 견고성을 끌어낼 수 있으며, 기준점에 대해서 샘플링을 진행하기 때문에 학습 시 수렴 속도가 빨라짐
 
 ```bash
 python train.py \
@@ -197,194 +194,268 @@ python train.py \
   --options dino.encoder_enabled=false
 ```
 
-이 모드는 `two_stage_type=standard`를 유지하므로 raw P2~P5 memory에서 수행하는
-top-k proposal 선택, deformable decoder, denoising과 Hungarian matching은 그대로
-동작한다. 따라서 일반적인 decoder-only detector가 아니라 DINO encoder layer의
-기여만 비교하는 ablation이다. ON/OFF 모델은 parameter 구성이 달라 checkpoint를
-서로 resume할 수 없으므로 별도 output/weights 디렉터리를 사용해야 한다.
+- 이 모드는 `two_stage_type=standard`를 유지하므로 raw P2~P5 memory에서 수행하는 top-k proposal 선택, deformable decoder, denoising과 Hungarian matching은 그대로 동작함 
+- `encoder_enabled`가 ON/OFF로 지정됨에 따라 모델의 parameter 구성이 달라지게 되기 때문에 서로의 checkpoint를 사용할 수 없음에 유의  
+- `two_stage_type`: decoder 초기 query를 만드는 방식
+  - `no`: 학습되는 고정 anchor(`refpoint_embed`)와 content query 사용
+  - `standard`: encoder memory의 모든 token을 proposal로 보고 class score 상위 `num_queries`개를 초기 reference box로 선택 (content query는 학습 embedding, 즉 DINO의 mixed query selection)
+  - vendored 코드는 이 두 값만 허용하며, 본 프로젝트는 `DINO_4scale.py`의
+    `standard`로 고정되어 있다 (`--options`로 변경 불가)
+
+
 
 ### 로컬 multi-GPU DDP
 
 GPU ID를 두 개 이상 지정하면 `train.py`가 선택한 GPU마다 process를 하나씩
-생성한다. 두 backend 모두 같은 launcher를 사용한다.
+생성함
 
 ```bash
 python train.py --devices 0,1 --config configs/dino_train.yaml
 python train.py --devices 2,3 --config configs/cascade_rcnn_train.yaml
 ```
 
-`--devices`의 ID는 부모 process에서 PyTorch에 보이는 CUDA device 기준이다.
-부모는 `torch.multiprocessing.spawn`으로 process를 만들고 각 process에 rank,
-world size와 선택 GPU를 직접 전달한다. 각 child는 전달받은 값으로
-`torch.distributed` NCCL process group을 생성하고 종료 시 해제한다.
+- `--devices`의 ID는 부모 process에서 PyTorch에 보이는 CUDA device 기준
+  - 부모는 `torch.multiprocessing.spawn`으로 process를 만들고 각 process에 rank, world size와 선택 GPU를 직접 전달함
+  - 각 child는 전달받은 값으로 `torch.distributed` NCCL process group을 생성하고 종료 시 해제
 
-`training.batch_size`와 `--batch-size`는 항상 global batch다. world size로 정확히
-나누어지지 않으면 process를 생성하기 전에 거부한다. 예를 들어 global batch 6을
-GPU 두 장에서 실행하면 GPU당 batch는 3이다. `run.num_workers`는 process당 값이다.
+- `training.batch_size`와 `--batch-size`는 항상 global batch
+  - ex) global batch=6이고 설정 device가 2개이면 GPU당 batch는 3
+- `run.num_workers`는 process당 값
+- GPU 하나만 지정하면 DDP를 만들지 않고 해당 device에서 실행
+  ```bash
+  python train.py --devices 2 --config configs/dino_train.yaml
+  python train.py --devices 2 --config configs/cascade_rcnn_train.yaml
+  ```
 
-GPU 하나만 지정하면 DDP를 만들지 않고 해당 device에서 실행한다.
+- checkpoint, config, log와 MLflow run은 global rank 0만 기록함
+- 평가 prediction과 loss 통계는 모든 rank에서 수집
+- 재개할 때 GPU 수는 달라져도 됨. 조건은 [학습 재개](#학습-재개) 참고
 
+### step에 대한 checkpoint 저장 주기 설정
+- PubLayNet은 디바이스에 따라 epoch당 iteration이 많아지기 쉬움
+  - Colab에서 G4를 사용하면 batch 6이 최적
+  - 이 경우 epoch은 **50,000+**의 iterations를 가짐
+- epoch 단위 저장만으로는 중간에 끊기면 그 epoch을 처음부터 다시 학습해야 하는 경우가 발생해 컴퓨팅 시간이 낭비되는 문제가 있음
+- 이를 최소화하는 목적으로 지정된 step마다 학습 상태를 저장하고, 이전에 중단된 지점으로부터 최대한 가까운 과거시점의 step부터 재개할 수 있게 함
 ```bash
-python train.py --devices 2 --config configs/dino_train.yaml
-python train.py --devices 2 --config configs/cascade_rcnn_train.yaml
+python train.py --config configs/dino_train.yaml --resume-step --options training.save_every_steps=1000
 ```
-
-checkpoint, config, log와 MLflow run은 global rank 0만 기록한다. 평가 prediction과
-loss 통계는 모든 rank에서 모은다. 동일한 pyramid 설정의 checkpoint는 단일 GPU와
-DDP 사이에서 호환된다.
-
+- 현재는 우선 DINO에 대해서만 적용되어있음
+- `--options`로 세부 설정을 조작해야 함(아직 테스팅 필요)
+  - `--options training.save_every_steps=1000`과 같이 지정하며, 이를 지정하게 되면 epoch 기준으로 지정된 iter에 도달했을 때 그 시점에서의 학습 상태를 저장함
+  - epoch이 완료되는 시점에는 지정 step과 무관하게 저장됨
+    - epoch이 완료되면 그 시점에서는 `recent.pth`와 `recent-step.pth`는 동일한 내용을 갖게 됨.
+  - default: 0, 이 경우는 epoch 기준 checkpoint 저장만 진행됨.
+  
 ### 학습 재개
-
-`--resume`은 `paths.weights_dir/recent.pth`에서 학습을 재개한다.
 
 ```bash
 python train.py --config configs/dino_train.yaml --resume
 python train.py --config configs/cascade_rcnn_train.yaml --resume
 ```
+- 실행 시 `--resume`을 명시하면 yaml에서 지정된 `recent.pth` 경로에 실제 파일이 있는지 확인하고 학습을 재개
+  - model, optimizer, LR scheduler, AMP 활성화 시 scaler와 완료된 epoch/iteration 상태를 복원함
+  - DINO는 지금까지의 최고 mAP도 복원함. 재개 후 평가 결과가 이전 최고값보다 높을 때만 `best_*.pth`가 갱신됨
+- step으로 저장된 것이 최근 것이라면 `--resume` 대신 `--resume-step`을 사용할 수 있으며(DINO만 해당), 마찬가지로 yaml에 지정된 `recent-step.pth` 경로에 파일 존재 여부를 확인해 학습을 재개함
+  - step 저장(`training.save_every_steps`)을 켠 학습이라면 `recent-step.pth`가 항상 최신이므로 `--resume-step`을 사용하면 됨
+- epoch 경계에서 재개하면 GPU 수, batch, gradient accumulation을 바꿔도 됨
+- DINO를 epoch 중간에서 재개하려면 아래 세 값이 저장 시점과 같아야 함. 다르면 오류를 내고 멈춤
+  - `run.seed`: 중단된 epoch의 sample 순서를 정함
+  - global batch(`training.batch_size`)
+  - epoch당 step 수: global batch가 같아도 GPU 수에 따라 마지막 padding 때문에 최대 1 차이 날 수 있음
+- GPU 수, GPU당 batch, `dino.gradient_accumulation_steps`는 epoch 중간에서도 바꿀 수 있음
+  - 학습 sampler는 GPU 수와 관계없이 `seed + epoch`로 순서를 정하고, 각 GPU에 이미지를 번갈아 나눠 줌
+  - 그래서 모든 GPU의 k번째 batch를 합치면 GPU 수와 무관하게 같은 이미지 묶음이 됨
+  - 재개 시에는 이미 학습한 batch를 이미지 로딩 전에 건너뜀
 
-임의 checkpoint 경로를 `--resume`에 전달하거나 output 디렉터리에서 checkpoint를
-자동 탐색하지 않는다. 설정된 평가 주기와 마지막 epoch의 validation이 성공하면
-`recent.pth`를 갱신한다. resume 시 model, optimizer, LR scheduler, AMP 활성화 시
-scaler와 완료된 epoch/iteration 상태를 복원한다.
+#### 저장되는 checkpoint (DINO)
 
-DINO에서 `--options training.save_every_steps=1000`을 지정하면 1,000 iteration마다
-중간 체크포인트를 `paths.weights_dir/recent-step.pth`에 저장한다. 기본값 `0`은 중간
-저장을 끈다. 검증을 수행하는 epoch 마지막 iteration과 겹치면 검증 후 `recent.pth`에
-저장한다. 중단 후 같은 실험의 더 최신 파일을 확인해 `--resume` 또는 `--resume-step`을
-선택한다. 다음 중간 체크포인트도 저장하려면 재개 명령에 저장 주기를 다시 지정한다.
+| 파일 | 저장 시점 | 내용 | 용도 |
+|---|---|---|---|
+| `recent.pth` | 평가가 끝난 epoch마다 | model(EMA 포함), optimizer, LR scheduler, scaler, epoch, 다음 step 위치, 최고 mAP, 실행 인자 | `--resume`, 추론 |
+| `recent-step.pth` | `training.save_every_steps` step마다와 epoch 끝마다(평가 후) | `recent.pth`와 같음 | `--resume-step`, 추론 |
+| `best_regular.pth` | 평가 mAP가 지금까지 최고일 때 | model, epoch, 실행 인자 | 추론 |
+| `best_ema.pth` | `dino.use_ema: true`이고 EMA 평가 mAP가 최고일 때 | model(EMA weight), epoch, 실행 인자 | 추론 |
 
-```bash
-python train.py --config configs/dino_train.yaml --resume-step --options training.save_every_steps=1000
-```
+- best 파일에는 optimizer 상태가 없으므로 학습 재개에는 쓸 수 없음
+  - 재개는 항상 `recent*.pth`로 함
+  - AdamW 상태(parameter 수의 2배)를 빼서, 크기가 recent 파일의 약 1/3임
+- EMA를 쓰면 regular와 EMA가 하나의 최고값을 두고 비교됨(원본 DINO 동작)
+- 모든 파일은 임시 파일에 쓴 뒤 교체하므로, 저장 중 중단되어도 이전 파일이 남음
 
-DINO의 epoch 중간 재개는 저장된 iteration과 LR 진행 위치를 복원한다. 동일한
-epoch당 iteration 수, GPU당 배치 크기, GPU 개수가 필요하다. DataLoader는 새로
-시작하므로 중단 없이 실행했을 때와 이미지 순서가 달라질 수 있다.
-
-현재 pyramid는 stride-16 DiT feature를 먼저 `768 → pyramid_channels`로 projection한
-뒤 P2/P3/P4/P5로 변환한다. projection 이전에 768 channel로 pyramid를 만들던 legacy
-detector checkpoint는 shape와 optimizer state가 달라 resume할 수 없다. 이 경우
-동일한 DiT pretrained checkpoint에서 새 detector 학습을 시작해야 한다.
-
-## PubLayNet subset runtime 검증
-
-`smoke_*` 분기나 테스트 전용 동작을 본 학습 코드에 넣지 않는다. 별도 validator가
-원본 PubLayNet 이미지의 symlink와 축소 COCO annotation을 임시 작업 디렉터리에 만든
-뒤 실제 `train.py` 경로를 실행한다. 원본 dataset은 수정하지 않는다.
-
-하이퍼파라미터 screening용 split은 공식 validation을 사용하지 않고 원본 train에서
-서로 겹치지 않게 만든다. 선택된 image ID는 `subset-manifest.json`에 저장된다.
-
-```bash
-python scripts/publaynet_subset.py /data/publaynet /data/publaynet-screening \
-  --train-images 30000 --validation-images 2000 --seed 42
-```
-
-```bash
-python scripts/validate_dino_training.py \
-  --data-root /data/publaynet \
-  --pretrained /weights/dit-base-224-p16-500k-62d53a.pth \
-  --devices 2
-
-python scripts/validate_cascade_training.py \
-  --data-root /data/publaynet \
-  --pretrained /weights/dit-base-224-p16-500k-62d53a.pth \
-  --devices 2
-```
-
-`--devices 2`처럼 ID 하나를 전달하면 지정한 GPU의 single-process 경로를 검증한다.
-`--devices 0,1`처럼 둘 이상을 전달하면 같은 validator가 DDP 경로를 검증한다.
-
-두 validator는 fresh 학습과 resume 학습을 순서대로 실행하고 다음을 검사한다.
-
-- 실제 GPU forward/backward 및 평가(2개 이상이면 DDP와 분산 평가)
-- FP16 AMP와 DiT activation checkpointing
-- validation 이후 `recent.pth` 생성
-- optimizer, LR scheduler, AMP scaler 및 진행 상태 저장·복원
-- MLflow run의 single/DDP tag와 world-size metadata(DDP에서는 rank 0만 기록)
-
-DINO validator는 fused AdamW를 항상 검사하고, multi-GPU에서는 gradient bucket
-view와 static-graph DDP도 검사한다.
-기본 실행은 빠른 검증을 위해 DINO encoder/decoder layer 수를 줄인다. 전체 DINO
-detector layer로 검증하려면 `--full-detector`를 추가한다. Cascade validator는
-Cascade 구조를 유지하고 proposal sampling batch만 줄인다.
-
-자동 생성된 작업 디렉터리는 성공하면 삭제되고 실패하면 분석을 위해 남는다.
-`--work-dir`에는 비어 있는 디렉터리를 지정할 수 있으며, 자동 생성 디렉터리를
-성공 후에도 유지하려면 `--keep-work-dir`를 사용한다.
+#### gradient accumulation
+- 학습 환경(ex: Colab, runpod)이 바뀌어 GPU 수나 GPU 메모리가 달라져도 최대한 같은 global batch로 학습을 이어가기 위해 적용함
+- DINO에만 적용되어 있고, Cascade R-CNN은 추후 추가 예정(26/12/14 기준)
+- `--options`로 지정
+  ```bash
+  python train.py \
+    ...
+    --options dino.gradient_accumulation_steps=2
+    ...
+  ```
+  - GPU당 batch를 지정한 값만큼의 micro-batch로 균일하게 나눠 forward/backward하고, optimizer step은 한 번만 진행함
+  - default: 1 (나누지 않음. 같은 학습 경로를 micro-batch 1개로 실행)
+- 조건: GPU당 batch(`training.batch_size` ÷ GPU 수)가 이 값으로 나누어떨어져야 함
+  - 학습 process를 띄우기 전에 검사함
+  - ex) global batch 6, accumulation 2인 경우
+    - GPU 1장: GPU당 6 → 6 ÷ 2 = 3장씩 처리, 허용
+    - GPU 2장: GPU당 3 → 3 ÷ 2 = 1.5, 정수로 나누어떨어지지 않아 거부됨
+- micro-batch로 나눠도 결과가 같게 유지되는 것
+  - loss 분모(box 수)는 모든 GPU의 global batch 기준
+  - denoising query 배치(padding 크기, group 수)는 모든 GPU 중 이미지당 최대 box 수 기준
+  - 그래서 micro-batch gradient의 합은 나누지 않은 global batch의 gradient와 같고, GPU 수가 바뀌어도 같은 기준이 유지됨
+  - warmup, max_steps, 지표 기록, checkpoint 주기는 optimizer step 기준이라 accumulation과 무관함
+- multi-GPU(DDP)에서 accumulation > 1이면
+  - 마지막 micro-batch를 제외한 backward는 GPU 간 gradient 동기화를 생략하고, step마다 한 번만 동기화함
+  - 이 경우 `dino.ddp_static_graph`는 자동으로 꺼짐
+    - static graph와 함께 쓰면 PyTorch가 첫 iteration에서 내부 오류가 발생하기 때문에 이를 방지하기 위함
+    - DiT의 activation checkpoint는 static graph 없이도 동작함
+  - 실제로 적용된 값은 로그의 `DDP static_graph: ...`에서 확인 가능
+- 재개 시 accumulation 값은 바꿔도 됨(epoch 중간 포함). 조건은 [학습 재개](#학습-재개) 참고
+- 한계: GPU 수가 바뀌면 학습 조건은 같지만 결과까지 동일함을 보장하지 않음
+  - 미미한 차이이지만 사용 시 감안해야할 부분이므로 명시함.
+  - 이미지 padding은 한 batch 안의 이미지는 그중 가장 큰 이미지 크기에 맞춰 빈 영역을 채우는 역할을 하는데, DiT encoder는 이 빈 영역도 입력으로 보기 때문에 padding 크기가 달라지면 encoder 출력도 조금 달라짐
+    - ex) global batch 6
+      - GPU 1장: 6장 모두 그중 가장 큰 이미지 크기에 맞춰 padding
+      - GPU 2장: 각 batch에서 가장 큰 이미지에 맞춰 padding, 작은 이미지끼리 모인 쪽은 빈 영역이 줄어듦.
+  - 데이터 증강(좌우 반전, 크기 선택), denoising noise, DiT drop path 등의 난수에 대한 진행 상태는 저장하지 않음
+    - 재개하면 난수열이 seed부터 다시 시작되어 끊기지 않고 학습한 경우와 결과가 조금 달라짐
+    - GPU마다 난수열이 따로 있기 때문에 GPU 수가 바뀌면 저장한 상태를 옮길 수 없어 저장하지 않음
 
 ## 추론
 
-추론은 full detector checkpoint가 필요하므로 항상 `--resume`을 요구한다. 입력은
-지원 이미지 파일 하나 또는 이미지가 직접 들어 있는 디렉터리다. 디렉터리는
-재귀 탐색하지 않는다.
+- 학습한 detector 가중치로 이미지의 layout box를 예측하고, 결과를 COCO detection 결과 형식의 JSON으로 저장함
+- `inference.py`를 사용하는데, `inference.py` 자체는 추론 결과만을 산출하도록 되어있기 때문에 정답 annotation을 필요로 하지 않음
 
-```bash
-# JSON은 stdout, visualization은 OUTPUT_DIR/inference에 저장
-python inference.py \
-  --config configs/dino_train.yaml \
-  --resume \
-  --image page.jpg
+### Usage
+- 이미지 한 장에 대한 추론  
+  결과 JSON은 page.jpg가 있는 디렉토리에 저장됨
+  ```bash
+  python inference.py \
+    --config configs/dino_train.yaml \
+    --checkpoint weights/recent.pth \
+    --images ./images/page.png
+  ```
+- 이미지 여러 장에 대한 추론  
+  이미지 폴더 경로를 입력받은 경우, 그 폴더와 같은 위치에 결과 JSON이 저장되므로 이 JSON과 이미지 폴더가 pair로 관리가 용이하도록 구성해야 함
+  ```bash
+  python inference.py \
+    --config configs/dino_train.yaml \
+    --checkpoint weights/best_regular.pth \
+    --images ./images/
+  ```
 
-# 폴더 추론, JSON/visualization 경로 지정
-python inference.py \
-  --config configs/cascade_rcnn_train.yaml \
-  --resume \
-  --image pages \
-  --score-threshold 0.6 \
-  --json-output outputs/cascade-predictions.json \
-  --visualization-dir outputs/cascade-visualizations
+### 인자
 
-# visualization 없이 JSON만 생성
-python inference.py \
-  --config configs/dino_train.yaml \
-  --resume \
-  --image pages \
-  --json-output outputs/predictions.json \
-  --no-visualize
-```
+| 인자 | 설명 |
+|---|---|
+| `--checkpoint` | **필수.** 사용할 detector checkpoint 파일 경로. 학습이 저장한 `*.pth`의 경로를 지정한다. 파일을 로드하면 그 안의 `model` 항목을 읽는다. |
+| `--config` | 그 checkpoint를 학습할 때 쓴 YAML. 모델 구조(예: `dino.encoder_enabled`, `dit.pyramid_channels`)와 입력 크기를 이 YAML로 만들기 때문에, 학습 때와 다르면 오류가 발생하거나 다른 입력 조건으로 추론된다. |
+| `--images` | **필수.** 추론할 이미지. 경로가 이미지 확장자(BMP, JPEG/JPG, PNG, TIFF/TIF, WebP)로 끝나면 그 이미지 한 장을, 그렇지 않으면 그 경로를 디렉터리로 보고 바로 아래의 이미지를 전부 읽는다. 하위 디렉터리는 읽지 않는다. |
+| `--score-threshold` | score가 이 값 이상인 box만 출력한다. 생략하면 YAML의 `dino.score_threshold` 또는 `cascade_rcnn.score_threshold`(기본 0.5)를 쓴다. |
+| `--json-output` | 결과 JSON을 저장할 파일. 생략하면 `--images`와 같은 위치의 `result.json`에 저장한다. `--images ./images/`이면 `./result.json`, `--images ./images/page.png`이면 `./images/result.json`이다. |
+| `--draw-boxes-to` | 입력 이미지마다 예측 box를 그린 사본을 이 디렉터리에 **입력 파일과 같은 이름으로** 저장한다. box는 category별 색으로 그리고, box 왼쪽 위에 `<category 이름> <score>` 라벨을 붙인다. 원본을 덮어쓰지 않도록 입력 이미지 디렉터리와 같은 디렉터리를 지정하면 경고문을 출력하고 실행을 멈춘다. 생략하면 이미지를 만들지 않는다. |
 
-지원 확장자는 BMP, JPEG/JPG, PNG, TIFF/TIF, WebP다. `--score-threshold`를 생략하면
-선택한 detector YAML의 `score_threshold`를 사용한다. visualization은 기본적으로
-활성화된다.
+- 추론의 mixed precision은 `run.eval_amp`만 따른다. 학습용 `run.amp`는 무시하므로, 학습에 쓴 YAML을 그대로 `--config`로 넘겨도 된다.
 
-두 backend의 prediction JSON record 형식은 동일하다.
+추론을 진행하면 추론에 소요되는 시간을 측정하며, 추론이 끝나면 소요 시간이 출력된다.
+- 예시
+  ```
+  Latency per image: p50 182.4 ms, p95 241.0 ms | throughput 5.21 img/s | total 19.20 s for 100 images
+  Predicted boxes: 1873
+  ```
+
+### 결과 JSON 형식
+
+- PubLayNet의 annotation 구조에 기반함
 
 ```json
 {
-  "image_id": "page",
-  "box_xyxy": [72.5, 104.0, 530.25, 688.75],
-  "score": 0.97,
-  "category_id": 1
+  "images": [
+    {"id": 1, "file_name": "PMC1234567_00003.jpg", "width": 612, "height": 792}
+  ],
+  "annotations": [
+    {
+      "id": 1,
+      "image_id": 1,
+      "category_id": 1,
+      "bbox": [72.5, 104.0, 457.75, 584.75],
+      "area": 267667.31,
+      "iscrowd": 0,
+      "score": 0.97
+    }
+  ],
+  "categories": [
+    {"id": 1, "name": "Text"}, {"id": 2, "name": "Title"}, {"id": 3, "name": "List"},
+    {"id": 4, "name": "Table"}, {"id": 5, "name": "Figure"}
+  ]
 }
 ```
 
-box는 원본 이미지 좌표의 XYXY 형식이고 `category_id`는 PubLayNet의 1-based ID다.
+- `images`: 입력 이미지. 예측 결과가 존재하지 않아도 포함함
+  - `id`: 입력 이미지를 파일 이름순으로 정렬해 1부터 붙인 번호
+  - `file_name`: 입력 파일명
+  - `width`, `height`: 원본 이미지의 크기
+- `annotations`: 예측 box 정보. annotations 하나는 곧 bbox 하나
+  - `bbox`: 원본 이미지 좌표의 `[x, y, width, height]`
+  - `area`: `width × height`
+  - `iscrowd`: PubLayNet과 동일한 구색을 위해 명시됨. 사용되지 않아 값이 고정임
+  - `score`: 예측 신뢰도
+- `categories`: 추론된 클래스. PubLayNet category 명시를 그대로 따름
 
 ## MLflow
+MLflow 기록은 기본으로 켜져 있다(`tracking.enabled: true`).  
+학습을 실행할 때마다 MLflow run이 하나씩 만들어지며, DDP에서는 rank 0 process만 기록한다.
 
-MLflow tracking은 기본적으로 활성화된다. 학습과 추론 run에 다음을 기록한다.
+### 기록 내용
 
-- detector, action, distributed tag
-- fresh run의 `effective-config.yaml`과 resume별 `resume-configs/` 설정
-- 학습 run의 global/per-GPU batch, annotation SHA-256과 모든 run의 world size
-- train loss/LR 및 COCO evaluation metric
-- train 처리량·peak GPU memory와 추론 end-to-end latency/처리량
+| 종류 | 내용 |
+|---|---|
+| tag | `detector`(`dino` / `cascade_rcnn`), `action`(`train`), `distributed`(DDP 여부, `true` / `false`) |
+| parameter | YAML과 CLI를 병합한 최종 설정 전체, `runtime.world_size`(GPU 개수). 학습 run은 추가로 `runtime.global_batch_size`, `runtime.batch_size_per_gpu`, train/val annotation 파일의 SHA-256(같은 데이터셋으로 학습했는지 확인하는 용도) |
+| artifact | `effective-config.yaml`: 최종 설정 전체. 재개 학습이 같은 run에 이어 기록할 때는 `resume-configs/resume-<N>/`에 그 재개 시점의 최종 설정(`effective-config.yaml`)과 runtime 값(`runtime.yaml`: GPU 개수, batch 크기, annotation SHA-256)을 추가로 저장한다(N은 재개 횟수). |
+| metric | 아래 표 |
 
-정상 종료된 동일 detector run을 resume하면 `weights/mlflow-run-id.txt`의 run ID를
-재사용해 history를 이어 쓴다. 이전 attempt가 `FAILED`, `KILLED`, `RUNNING` 상태이거나
-tracking store에서 사라졌다면 중복 step을 만들지 않도록 `resume_of` tag가 붙은 새
-attempt를 시작한다. DINO는 raw loss와 `_scaled` loss 및 `train_epoch/*`를 구분하고,
-Cascade는 학습 주기와 무관하게 평가가 발생한 step의 `eval/*` metric을 기록한다.
+| metric | DINO | Cascade R-CNN |
+|---|---|---|
+| `train/*`: step마다의 loss와 LR | x축 = 학습 step, `tracking.log_every_steps` 간격으로 기록 | 같음 |
+| `train_epoch/*`: epoch 평균 loss, 학습 처리량, peak GPU memory | x축 = epoch | 없음 |
+| `runtime/*`: epoch 구간의 학습 처리량, peak GPU memory | 없음 (`train_epoch/*`에 포함) | x축 = 학습 step |
+| `eval/*`: 평가 결과(COCO bbox mAP, category별 AP) | x축 = **epoch** | x축 = **학습 step** |
 
-기본 local backend store는 `sqlite:///mlflow.db`다.
+- DINO의 loss는 두 가지 이름으로 기록한다. `loss_bbox`처럼 이름만 있는 값은 loss weight를
+  곱하기 전의 값이고, `loss_bbox_scaled`처럼 `_scaled`가 붙은 값은 loss weight를 곱한 값이다.
+  `loss`는 `_scaled` 값의 합으로, 실제로 최적화하는 값이다.
+- DINO에서 `dino.use_ema: true`이면 EMA 모델의 평가 결과를 `eval_ema/*`에 따로 기록한다.
+- Cascade R-CNN의 `eval/*`는 평가가 실행된 step에 기록한다. 그 step이 `tracking.log_every_steps`
+  간격과 맞지 않아도 빠뜨리지 않는다.
+- 두 detector의 `eval/*` 곡선을 비교할 때는 x축 단위가 다르다는 점(DINO는 epoch, Cascade R-CNN은
+  학습 step)에 주의한다.
+
+### 재개 학습과 MLflow run
+
+학습 run의 ID는 `paths.weights_dir/mlflow-run-id.txt`에 저장된다. `--resume` 또는
+`--resume-step`으로 재개하면 이 ID의 이전 run 상태를 보고 기록할 run을 정한다.
+
+| 이전 run 상태 | 동작 |
+|---|---|
+| 정상 종료(`FINISHED`)이고, 같은 experiment의 같은 detector 학습 run | 이전 run에 이어서 기록한다. 예: 12 epoch 학습을 마친 뒤 `training.epochs`를 늘려 이어서 학습하는 경우 |
+| 오류로 중단(`FAILED`), 강제 종료(`KILLED`), 종료 처리 없이 끊김(`RUNNING`으로 남음), tracking 저장소에서 찾을 수 없음, 또는 experiment·detector가 다름 | 새 run을 만든다. 새 run의 `resume_of` tag에 이전 run ID를, `resume_source_status` tag에 이전 run 상태를 기록한다. |
+
+중단된 run에 이어 기록하지 않는 이유: 중단된 run에는 마지막 checkpoint 이후 step의 metric까지
+기록되어 있다. 재개 학습은 checkpoint 시점부터 다시 학습하므로, 같은 run에 이어 쓰면 같은
+step에 값이 두 번 기록된다.
+
+### 저장 위치와 설정
+
+기본 저장 위치는 `sqlite:///mlflow.db`다. 학습을 실행한 디렉터리 기준의 상대 경로다.
 
 ```bash
 mlflow ui --backend-store-uri sqlite:///mlflow.db
 ```
 
-다른 tracking server는 `tracking.tracking_uri`로 지정하고, 끄려면 다음 override를
-사용한다.
+다른 MLflow tracking server를 쓰려면 `tracking.tracking_uri`를 지정한다. MLflow 기록을 끄려면
+다음과 같이 실행한다.
 
 ```bash
 python train.py \
@@ -392,54 +463,49 @@ python train.py \
   --options tracking.enabled=false
 ```
 
-## 테스트
-
-정적·계약·optimizer/model 테스트는 실제 PubLayNet이나 Detectron2 없이 실행할 수
-있다.
-
-```bash
-python -m pytest -q
-python -m compileall -q train.py inference.py src scripts tests
-git diff --check
-```
-
-실제 GPU, CUDA extension, DDP, checkpoint resume까지 확인하려면 앞의 backend별
-PubLayNet subset validator를 사용한다.
-
 ## 주요 구조
 
 ```text
 dino_dit/
-├── train.py                         # 학습 및 local DDP 진입점
-├── inference.py                     # 단일/폴더 추론 및 visualization
-├── configs/                         # 버전 관리하는 backend별 실험 YAML
+├── train.py                          # 학습 진입점 (단일 GPU / DDP)
+├── inference.py                      # 추론 진입점 (이미지 파일 / 디렉터리)
+├── configs/                          # 실험 설정 YAML: detector별 로컬용(*_train.yaml), Colab용(*_colab.yaml)
 ├── scripts/
-│   ├── build_dino_ops.sh            # vendored DINO CUDA op 빌드
-│   ├── download_from_huggingface.py  # PubLayNet 다운로드 및 COCO 변환
-│   ├── publaynet_subset.py           # validator 공통 subset 생성
-│   ├── validation_runtime.py          # checkout src/와 child 환경 bootstrap
-│   ├── validate_dino_training.py     # DINO actual-runtime 검증
-│   └── validate_cascade_training.py  # Cascade actual-runtime 검증
+│   ├── build_dino_ops.sh             # DINO deformable attention CUDA extension 빌드
+│   └── download_from_huggingface.py  # PubLayNet 다운로드 및 COCO 형식 변환
 ├── src/dit_layout_bench/
-│   ├── arguments.py                 # CLI와 config 생성
-│   ├── config.py                    # strict YAML merge와 RunConfig
-│   ├── launcher.py                  # local rank/GPU remapping과 spawn
-│   ├── runtime.py                   # CUDA/process-group lifecycle
-│   ├── backends/                    # DINO/Cascade adapter
-│   ├── models/                      # clean-room DiT와 shared pyramid
-│   ├── resources/                   # package 기본 YAML과 DINO bridge config
-│   ├── data.py, spec.py             # PubLayNet 데이터/category 계약
-│   ├── checkpoint.py                # pretrained/resume shape 검증
-│   ├── prediction.py                # 공통 prediction/visualization
-│   ├── tracking.py                  # rank-aware MLflow
-│   └── _vendor/dino/                # vendored IDEA DINO + Apache-2.0 LICENSE
-└── tests/
+│   ├── arguments.py                  # CLI 인자 해석, YAML과 CLI 값을 병합해 RunConfig 생성
+│   ├── config.py                     # YAML 병합 규칙과 RunConfig
+│   ├── settings_validation.py        # 설정 값 범위 검사
+│   ├── paths.py                      # 고정 파일 이름 (recent.pth, recent-step.pth, mlflow-run-id.txt)
+│   ├── launcher.py                   # --devices 해석과 GPU별 process 생성
+│   ├── runtime.py                    # CUDA 장치 선택과 DDP process group 생성·해제
+│   ├── backends/                     # detector별 연결 코드 (dino.py, cascade_rcnn.py)
+│   ├── models/                       # DiT backbone(dit.py)과 두 detector가 공유하는 pyramid(pyramid.py)
+│   ├── resources/                    # detector별 기본 YAML, DINO 원본 형식의 연결 설정
+│   ├── data.py, spec.py              # PubLayNet 데이터 로딩과 category 정의
+│   ├── optim.py                      # backbone과 detector의 LR을 나눈 parameter group
+│   ├── evaluation.py                 # category별 AP 출력
+│   ├── checkpoint.py                 # checkpoint 읽기와 shape 검사
+│   ├── prediction.py                 # prediction JSON과 visualization 이미지 생성
+│   ├── tracking.py                   # MLflow 기록
+│   └── _vendor/dino/                 # IDEA-Research DINO 원본 소스 (Apache-2.0 LICENSE 포함)
 ```
 
-상위 workspace의 다른 DiT/DINO checkout은 runtime dependency가 아니다. DINO 소스는
-`src/dit_layout_bench/_vendor/dino/`에 고정되어 있고, backbone/FPN은 MPViT wrapper를
-import하거나 복사하지 않고 표준 PyTorch 연산으로 구현했다.
+이 저장소는 외부 DiT·DINO 저장소 없이 단독으로 실행된다.
 
-더 자세한 내부 구조와 실험 계약은 [WORKFLOW.md](WORKFLOW.md), 제3자 구성요소와
-라이선스 경계는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), 남은 비교 실험은
-[TODO.md](TODO.md)를 참고한다.
+- **DINO**: IDEA-Research DINO 원본 소스를 `src/dit_layout_bench/_vendor/dino/`에 포함했다.
+  원본 Apache-2.0 LICENSE를 함께 보존한다. 학습 루프와 checkpoint 저장·재개 등 이 프로젝트에
+  필요한 부분은 수정했다.
+- **DiT backbone과 pyramid**: 원본 DiT detection 코드(`unilm/dit`의 `ditod`)에는 MPViT에서
+  유래한 코드가 포함되어 있다. 라이선스 문제를 피하기 위해 이 코드를 가져오거나 import하지 않고,
+  공개된 DiT/BEiT 구조를 표준 PyTorch 연산으로 다시 구현했다. 문서 상단의 "clean-room DiT"가
+  이 구현을 가리킨다. weight 이름과 shape는 원본과 같으므로 DiT pretrained checkpoint를 그대로
+  불러올 수 있다.
+
+관련 문서:
+
+| 문서 | 내용 |
+|---|---|
+| [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | 외부 구성 요소와 라이선스 |
+| [TODO.md](TODO.md) | 남은 비교 실험 |

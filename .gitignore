@@ -19,3 +19,6 @@ mlruns/
 mlflow.db
 publaynet.tar*
 .claude/
+AGENTS.md
+tests/
+WORKFLOW.md

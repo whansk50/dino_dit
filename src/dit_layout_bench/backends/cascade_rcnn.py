@@ -276,15 +276,21 @@ def _build_cfg(
     return cfg
 
 
-def _validate_resume_checkpoint(config: RunConfig) -> None:
-    if config.resume is None:
-        raise ValueError("Cascade R-CNN inference requires --resume")
+def _validate_detector_checkpoint(path: Path, config: RunConfig) -> None:
+    """Reject a checkpoint whose pyramid differs from the config, before loading.
 
+    Detectron2 reads the file again to load it, so this check memory-maps the
+    checkpoint and touches only the projection weight's shape instead of
+    reading every tensor twice. The loaded mapping is not kept: the file must
+    be unmapped before training rewrites it (Windows cannot replace a mapped
+    file).
+    """
     from dit_layout_bench.checkpoint import load_detector_checkpoint
 
     load_detector_checkpoint(
-        config.resume,
+        path,
         expected_pyramid_channels=config.dit["pyramid_channels"],
+        mmap=True,
     )
 
 
@@ -522,7 +528,7 @@ def train(config: RunConfig) -> None:
     config.output_dir.mkdir(parents=True, exist_ok=True)
     config.weights_dir.mkdir(parents=True, exist_ok=True)
     if config.resume is not None:
-        _validate_resume_checkpoint(config)
+        _validate_detector_checkpoint(config.resume, config)
     cfg = _build_cfg(
         api, config, for_training=True, runtime_device=str(device)
     )
@@ -538,19 +544,21 @@ def train(config: RunConfig) -> None:
     trainer.train()
 
 
-def build_predictor(config: RunConfig, *, score_threshold: float = 0.5):
+def build_predictor(
+    config: RunConfig, checkpoint: Path, *, score_threshold: float = 0.5
+):
     """Load a Cascade R-CNN checkpoint once and return a prediction callable."""
     api = _load_api()
     from dit_layout_bench.runtime import activate_device
 
     device = activate_device(config.device)
     _register_backbone(api)
-    _validate_resume_checkpoint(config)
+    _validate_detector_checkpoint(checkpoint, config)
     cfg = _build_cfg(
         api, config, for_training=False, runtime_device=str(device)
     )
     cfg.defrost()
-    cfg.MODEL.WEIGHTS = str(config.resume)
+    cfg.MODEL.WEIGHTS = str(checkpoint)
     cfg.MODEL.ROI_HEADS.SCORE_THRESH_TEST = score_threshold
     cfg.freeze()
     from detectron2.engine import DefaultPredictor
@@ -571,7 +579,7 @@ def build_predictor(config: RunConfig, *, score_threshold: float = 0.5):
         ):
             output = predictor(rgb[:, :, ::-1])["instances"].to("cpu")
         return [
-            prediction_record(image_path.stem, box, score, int(label) + 1)
+            prediction_record(box, score, int(label) + 1)
             for box, score, label in zip(
                 output.pred_boxes.tensor, output.scores, output.pred_classes
             )

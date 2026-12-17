@@ -40,8 +40,8 @@ DiT-B/16의 layer 3/5/7/11 출력은 모두 stride 16이다. 공유 pyramid가 �
                └──────────────────┬──────────────────┘
                                   ▼
           ┌──────────────────────────────────────────────────────┐
-          │ 공통 출력 record                                     │
-          │ image_id, box_xyxy(원본 좌표), score, category_id 1~5│
+          │ 공통 출력: PubLayNet annotation 구조 JSON            │
+          │ images(file_name) + annotations(bbox xywh, score)    │
           └──────────────────────────────────────────────────────┘
 ```
 
@@ -108,7 +108,7 @@ P는 원 논문의 완전한 재현이 아니라 현재 구조로 옮긴 **sourc
 | 4 | 반영 | Cascade 모델 전체 gradient clipping (`cascade_rcnn.clip_max_norm`, 0이면 끔) | A arm과 C-P의 clipping 조건 통제 | `backends/cascade_rcnn.py`, YAML, `settings_validation.py` |
 | 5 | 반영 | Cascade scheduler 선택 (`cascade_rcnn.lr_scheduler: multistep / cosine`) | C-P의 cosine과 A arm의 multistep을 설정으로 분리 | 위와 같음 |
 | 6 | 반영 | DINO LR 이중 drop 방지. 기본 scheduler를 multistep으로, step에서 `epochs > 2 × lr_drop_epoch`이면 거부 | 의도하지 않은 11·22 epoch 이중 감소 방지 | DINO YAML, `settings_validation.py` |
-| 7 | 반영 | train 처리량·peak GPU 메모리와 추론 end-to-end latency를 MLflow에 기록 | 비용 모델과 detector 비교 지표 | `inference.py`, DINO engine, Cascade hook |
+| 7 | 반영 | train 처리량·peak GPU 메모리는 MLflow에 기록. 추론 end-to-end latency(p50·p95)와 처리량은 추론 실행 시 stderr에 출력 | 비용 모델과 detector 비교 지표 | `inference.py`, DINO engine, Cascade hook |
 | 8 | 미반영 | iteration 단위 checkpoint와 partial-epoch resume | exact resume에는 sampler 위치와 scheduler 상태까지 함께 정의해야 함 | `_vendor/dino/main.py`, `backends/cascade_rcnn.py` |
 | 9 | 미반영 | DINO 입력 level 선택 (`dino.pyramid_levels`, 기본 P2~P5) | pyramid 생성 단계부터 선택해야 DDP unused parameter를 피할 수 있음 | `models/pyramid.py`, `backends/dino.py`, `settings_validation.py` |
 | 10 | 선택 | P arm용 crop 증강 (DETR식) | DiT와 detrex 공식 레시피 모두 crop 사용. 없으면 P는 ‘현재 코드 제약 안의 공식값’ | `backends/dino.py`, `backends/cascade_rcnn.py` |
@@ -209,7 +209,7 @@ seed 3개 기준 전체 계획의 학습량은 약 31.3M장이다. 비용은 pro
 
 ```text
 0 준비          반영 코드 검증, 미반영 항목 결정, DINO op 빌드
-   ◆ G0         CPU 계약 테스트와 validator 1 GPU·DDP 통과
+   ◆ G0         CPU 계약 테스트 통과
 1 데이터·probe  CPU pod에서 데이터 변환, GPU별 img/s·메모리 측정
    ◆ G1         데이터 장수 확인, GPU 종류·GPU당 batch 확정
 2 Screening     subset 3만/2천장, 노이즈 폭 측정, DINO 12·Cascade 6 trial
