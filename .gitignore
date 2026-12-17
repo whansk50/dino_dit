@@ -19,6 +19,7 @@ mlruns/
 mlflow.db
 publaynet.tar*
 .claude/
-AGENTS.md
 tests/
 WORKFLOW.md
+uv.lock
+EXPERIMENT_PLAN.md

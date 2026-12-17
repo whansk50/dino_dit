@@ -51,9 +51,6 @@ class DiTFeaturePyramid(nn.Module):
         self.num_channels = [out_channels] * 4
         self.strides = list(FEATURE_STRIDES)
 
-        # TODO: Compare PubLayNet COCO AP-small against the legacy 768-channel
-        # pyramid before treating this architecture as the final baseline.
-
     @staticmethod
     def pad(images: Tensor, mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
         if images.ndim != 4:
